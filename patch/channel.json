@@ -1,8 +1,8 @@
 {
   "schema": 1,
   "channel": "dev",
-  "revision": 106,
-  "version": "1.14.1-patch.106",
+  "revision": 107,
+  "version": "1.14.1-patch.107",
   "repository": "iricwang/defold",
-  "notes": "Local macOS build of remote 58eacb4a3a with preserved MCP fixes; synchronize editor, engine and local extension SDK."
+  "notes": "Windows local editor update: Remote input, streaming and shared engine startup fixes."
 }
