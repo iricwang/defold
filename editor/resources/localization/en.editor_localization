@@ -3161,8 +3161,9 @@ gui-layout.pivot = Pivot
 gui-layout.keep-appearance = Keep appearance when changing pivot
 gui-layout.native-anchors = Anchors follow the parent rectangle. Stretch preserves margins as the parent resizes. Existing nodes retain native adjustment until a preset is applied.
 gui-layout.rect-tool = Rect
-gui-layout.drag-help = Drag inside to move, edges to resize. Ctrl-drag the yellow pivot to snap to nine points. Shift: aspect ratio or movement axis. Escape: cancel. Auto size becomes Manual on resize. Exit animation preview to edit layout.
+gui-layout.drag-help = Rect tool (T). Drag inside to move, edges or corners to resize, outside corners to rotate, yellow pivot to reposition (double-click to reset). Alt: resize around pivot. Shift: aspect ratio, axis, or 15° snap. Escape: cancel.
 gui-layout.operation = Edit GUI layout
+gui-layout.scene-operation = Edit Rect
 gui-layout.layout-only = Exit animation preview before editing layout.
 
 gui-layout.rect-transform = Rect Transform
@@ -3826,3 +3827,34 @@ skeletal.property-mesh-tools = Mesh tools
 skeletal.size = Size
 skeletal.axis-width = W
 skeletal.axis-height = H
+
+skeletal.setup-remesh = Remesh · Setup mode
+skeletal.setup-rebind = Rebind · Setup mode
+skeletal.mesh-setup-pending = Key or undo the pending animation pose before remeshing or rebinding.
+
+skeletal.setup-remesh-short = Remesh
+skeletal.setup-rebind-short = Rebind
+
+skeletal.edit-deform = Deform
+skeletal.mesh-topology-help = Switch to setup mode to edit vertices and edges. Use Deform for animation keys.
+skeletal.mesh-mode-modify = Modify
+skeletal.mesh-mode-create = Create
+skeletal.mesh-mode-delete = Delete
+skeletal.mesh-edit-help = Click or box-select vertices; Cmd/Ctrl adds selection. Double-click deletes a vertex; drag to connect. Right-click cycles tools; right-drag pans. Esc/Space exits mesh editing.
+
+skeletal.trace-edit-help = Double-click an edge to insert, then drag immediately. Drag vertices to move. Cmd/Ctrl adds selection; double-click a vertex to delete. Create drags connect; Shift constrains axes. Right-drag pans. Space/Escape confirms; Cancel discards.
+
+skeletal.skin-default = Default
+skeletal.ik-bend = Bend
+skeletal.constraints = Constraints
+skeletal.slots = Slots
+skeletal.attachments = Attachments
+skeletal.tree-filter = Filter tree
+skeletal.tree-filter-reset = Show all
+skeletal.tree-expand-all = Expand all
+skeletal.tree-collapse-all = Collapse all
+skeletal.tree-lock = Lock tree scroll
+skeletal.tree-clear-search = Clear search
+skeletal.tree-toggle-visibility = Toggle visibility
+skeletal.tree-toggle-attachment = Toggle attachment
+skeletal.tree-new-constraint = Add constraint

@@ -170,9 +170,15 @@ else:
         except (ValueError, AttributeError) as error:
             Path(sys.argv[3]).write_text(json.dumps({"error": str(error)}, ensure_ascii=False))
             sys.exit(0)
-        slot = next(slot for slot in data["slots"] if slot["name"] == key[1])
-        matrices = mesh.bone_matrices(data)
-        local_matrix = np.linalg.inv(matrices[slot["bone"]]) @ mesh.pixel_matrix(data, key, size)
+        # Tracing produces attachment-local vertices. The slot's world matrix
+        # cancels from inverse(slot) * slot * attachment * pixels, regardless
+        # of bone inheritance. Do not run the external tool's normal-only rig
+        # evaluator (or invert a potentially singular world transform).
+        width, height = size
+        image_width, image_height = float(attachment["width"]), float(attachment["height"])
+        pixels = np.array([[image_width / width, 0, -image_width / 2],
+                           [0, -image_height / height, image_height / 2], [0, 0, 1]])
+        local_matrix = mesh.transform(attachment) @ pixels
         points = np.asarray(traced["points"])
         local = (local_matrix @ np.c_[points, np.ones(len(points))].T).T[:, :2]
         generated = {name: value for name, value in attachment.items() if name in ("name", "path", "color", "width", "height")}

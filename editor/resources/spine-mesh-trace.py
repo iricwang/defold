@@ -125,6 +125,43 @@ def optimize_outline(polygon, original, target, max_area, iterations, width, hei
     return polygon
 
 
+def adaptive_outline(original, fallback, detail, refinement, max_area, width, height):
+    """Remove pixel stair steps by geometric error, retaining full coverage.
+
+    GEOS outer hulls retain convex contour vertices. Douglas-Peucker can remove
+    those too, but can cut opaque pixels. Offset its result only as far as needed
+    to cover the original; reject changes that exceed the existing area budget.
+    The proven outer-hull result remains the fallback for sharp or thin shapes.
+    """
+    tolerance = .85 + min(width, height) * .008 * (1-detail/100)**2
+    bounds = box(0, 0, width, height)
+    error_limit = max(tolerance*4, shapely.hausdorff_distance(original.exterior, fallback.exterior))
+    # A lower tolerance can avoid a sharp miter while still removing stairs.
+    # Keep retries bounded, including when refinement is set to zero.
+    for epsilon in dict.fromkeys((tolerance, min(tolerance, .85))):
+        simplified = original.simplify(epsilon, preserve_topology=True)
+
+        def expanded(distance):
+            return simplified.buffer(distance, join_style=2, mitre_limit=2).intersection(bounds)
+
+        low, high = 0.0, epsilon * 2 + .01
+        candidate = expanded(high)
+        if candidate.geom_type != 'Polygon' or not candidate.is_valid or not candidate.covers(original):
+            continue
+        for _ in range(4 + int(refinement/25)):
+            distance = (low+high)*.5
+            proposal = expanded(distance)
+            if proposal.geom_type == 'Polygon' and proposal.is_valid and proposal.covers(original):
+                high, candidate = distance, proposal
+            else:
+                low = distance
+        if (candidate.area <= original.area*(1+max_area)
+                and len(candidate.exterior.coords) < len(fallback.exterior.coords)
+                and shapely.hausdorff_distance(original.exterior, candidate.exterior) <= error_limit):
+            return orient(Polygon(candidate.exterior), sign=1)
+    return fallback
+
+
 def trace(path, settings):
     # New panels persist integer percentages; retain legacy ratio compatibility.
     if 'uniform-percent' in settings:
@@ -202,10 +239,12 @@ def trace(path, settings):
     polygon = outer_hull(original, high)
     polygon = optimize_outline(polygon, original, target, max_area,
                                20+int(values['refinement']*4), w, h)
-    # Tie uniform spacing to the detail budget and perimeter. Image-size-based
-    # spacing used to refill sparse outlines with dozens of redundant points.
+    outer_vertices = len(polygon.exterior.coords)-1
+    polygon = adaptive_outline(original, polygon, values['detail'], values['refinement'], max_area, w, h)
+    # Uniform spacing follows retained curvature, not the original detail quota.
+    # Otherwise a smooth edge is immediately refilled with redundant vertices.
     boundary = list(orient(polygon, sign=1).exterior.coords)[:-1]
-    spacing = polygon.length / (target * (.25 + .75*values['uniform']))
+    spacing = polygon.length / (min(target, len(boundary)) * (.25 + .75*values['uniform']))
     points = []
     for a, b in zip(boundary, boundary[1:]+boundary[:1]):
         subdivisions = max(1, math.ceil(math.dist(a, b)/spacing)) if values['uniform'] > 0 else 1
@@ -230,5 +269,7 @@ def trace(path, settings):
             'size': [w, h], 'report': {'vertices': len(points), 'triangles': len(triangles), 'hull': len(points),
                                      'clipped_pixels': clipped, 'ignored_noise_pixels': ignored, 'islands_bridged': bridges,
                                      'added_area_ratio': polygon.area/original.area-1,
+                                     'outer_hull_vertices': outer_vertices, 'adaptive_vertices': len(boundary),
+                                     'uniform_added_vertices': len(points)-len(boundary),
                                      'outline_error_px': float(shapely.hausdorff_distance(original.exterior, polygon.exterior)),
-                                     'algorithm': 'OpenCV alpha / GEOS outer hull / constrained Delaunay'}}
+                                     'algorithm': 'OpenCV alpha / GEOS outer hull + coverage-safe Douglas-Peucker / constrained Delaunay'}}

@@ -47,13 +47,15 @@
 (def ^:private prop-popup
   (fx/make-binding-prop
     (fn [^Node node ^Popup popup]
-      (let [bounds (.localToScreen node (.getBoundsInLocal node))
-            ^Region root (-> popup .getContent .getFirst)]
-        (doto root
-          (.setMinWidth (.getWidth bounds))
-          (.setMaxWidth (.getWidth bounds)))
-        (.show popup node (- (.getMinX bounds) 12.0) (- (.getMaxY bounds) 6.0))
-        #(.hide popup)))
+      (let [bounds (.localToScreen node (.getBoundsInLocal node))]
+        (if-not bounds
+          fn/constantly-nil
+          (let [^Region root (-> popup .getContent .getFirst)]
+            (doto root
+              (.setMinWidth (.getWidth bounds))
+              (.setMaxWidth (.getWidth bounds)))
+            (.show popup node (- (.getMinX bounds) 12.0) (- (.getMaxY bounds) 6.0))
+            #(.hide popup)))))
     fx.lifecycle/dynamic))
 
 (defn- hide [state]
@@ -73,10 +75,19 @@
 (defn- set-selected-item [state item]
   (assoc state :selected-item item))
 
-(defn- handle-mouse-pressed [swap-state ^MouseEvent e]
-  (.requestFocus ^Node (.getSource e))
-  (.consume e)
-  (swap-state toggle))
+(defn- handle-focused-changed [show-on-focus swap-state focused]
+  (cond
+    (not focused) (swap-state hide)
+    show-on-focus (swap-state show)))
+
+(defn- handle-mouse-pressed [show-on-focus swap-state ^MouseEvent e]
+  (let [^Node node (.getSource e)
+        was-focused (.isFocused node)]
+    (.requestFocus node)
+    (.consume e)
+    (if (and show-on-focus (not was-focused))
+      (swap-state show)
+      (swap-state toggle))))
 
 (defn- handle-key-pressed [showing swap-state ^KeyEvent e]
   (when-not showing
@@ -179,8 +190,8 @@
           :fx/type fxui/horizontal
           :style-class "ext-combo-box"
           :pseudo-classes (if showing #{:showing} #{})
-          :on-focused-changed #(swap-state (if (and show-on-focus %) show hide))
-          :on-mouse-pressed #(handle-mouse-pressed swap-state %)
+          :on-focused-changed #(handle-focused-changed show-on-focus swap-state %)
+          :on-mouse-pressed #(handle-mouse-pressed show-on-focus swap-state %)
           :on-key-pressed #(handle-key-pressed showing swap-state %)
           :focus-traversable true
           :children [{:fx/type fx.label/lifecycle

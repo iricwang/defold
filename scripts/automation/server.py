@@ -71,6 +71,14 @@ def tools():
     session = {'session_id': STRING}
     operation = {'operation_id': STRING}
     definitions = [
+        ('editor_selection', 'Read the active Defold scene selection, including unsaved values. Each ref identifies one selected object. Rotation is local Euler XYZ in degrees. Use these guards and refs for editor_selection_edit.',
+         obj({'project_id': STRING}, ('project_id',)), True),
+        ('editor_selection_edit', 'Edit only the objects and properties returned by editor_selection. Supply absolute local values, using one change per ref/property. Rejects changed selection or history. Returns the updated selection; one native undo step.',
+         obj({'project_id': STRING, 'path': STRING, 'editorSessionId': STRING, 'expectedRevision': STRING,
+              'expectedHistory': STRING, **operation,
+              'changes': {'type': 'array', 'minItems': 1, 'maxItems': 64,
+                          'items': obj({'ref': STRING, 'property': STRING, 'value': {}}, ('ref', 'property', 'value'))}},
+             ('project_id', 'path', 'editorSessionId', 'expectedRevision', 'expectedHistory', 'operation_id', 'changes')), False),
         ('editor_snapshot', 'Read one GUI including unsaved graph content, node properties and undo guard. Does not save/open/select tabs.',
          obj({'project_id':STRING,'path':STRING},('project_id','path')),True),
         ('editor_gui_edit', 'Apply bounded existing-node base-layout property edits as one native undo transaction. Requires snapshot session/revision/history. Leaves file unsaved.',
@@ -200,12 +208,14 @@ def dispatch(service, name, arguments):
     name = name.removeprefix('defold_')
     if name == 'project_discover':
         return service.discover()
+    if name == 'editor_selection':
+        return service.editor_call(args['project_id'], 'selection', {})
     if name == 'editor_snapshot':
         return service.editor_call(args['project_id'],'snapshot',{'path':args['path']})
-    if name in ('editor_gui_edit','editor_history'):
+    if name in ('editor_gui_edit', 'editor_selection_edit', 'editor_history'):
         project_id=args.pop('project_id')
         key=args.pop('operation_id')
-        endpoint='edit' if name=='editor_gui_edit' else 'history'
+        endpoint = {'editor_gui_edit': 'edit', 'editor_selection_edit': 'selection/edit', 'editor_history': 'history'}[name]
         return service.operation(key,{'tool':name,'project_id':project_id,**args},
             lambda:service.editor_call(project_id,endpoint,{**args,'operationId':key}))
     if name == 'editor_preview_build':

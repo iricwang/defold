@@ -13,13 +13,15 @@
 ;; specific language governing permissions and limitations under the License.
 
 (ns editor.skeletal-animation-view-test
-  (:require [clojure.test :refer [deftest is]]
+  (:require [cljfx.plorer :as plorer]
+            [clojure.test :refer [deftest is]]
             [dynamo.graph :as g]
             [editor.skeletal-animation-data :as data]
             [editor.skeletal-animation-events :as events]
             [editor.skeletal-animation-geometry :as geometry]
             [editor.skeletal-animation-mesh :as mesh]
             [editor.skeletal-animation-slots :as slots]
+            [editor.skeletal-animation-smart-mesh :as smart-mesh]
             [editor.skeletal-animation-timeline :as timeline]
             [editor.skeletal-animation-tools :as tools]
             [editor.skeletal-animation-view :as view]
@@ -315,7 +317,7 @@
 (defn- invoke-key-action [context action]
   (let [committed (atom nil)
         messages (atom [])]
-    (with-redefs-fn {#'g/node-value (fn [_ _] (:draft @(:state context)))
+    (with-redefs-fn {#'view/baseline-document (fn [_] (:draft @(:state context)))
                      #'view/commit! (fn [_ doc] (reset! committed (data/validate-document doc)))
                      #'view/message! (fn [_ text] (swap! messages conj text))}
       #(action context))
@@ -574,7 +576,7 @@
         state (:state context)]
     (swap! state assoc :selected-keys (set (timeline/all-key-refs doc "default")))
     (with-redefs-fn
-      {#'g/node-value (fn [_ _] (:draft @state))
+      {#'view/baseline-document (fn [_] (:draft @state))
        #'view/attempt! (fn [_ action] (action))
        #'view/commit! (fn [_ updated] (swap! state assoc :draft updated))}
       #(do
@@ -691,7 +693,7 @@
         edited (data/set-keyframe doc "default" "arm" "x" 0.5 80.0 "linear")
         context (context doc "animate")]
     (swap! (:state context) #(-> % (dissoc :draft) (assoc :property "x" :auto-key false) (tools/stage-pose doc edited)))
-    (with-redefs [g/node-value (fn [_ _] doc)]
+    (with-redefs [view/baseline-document (fn [_] doc)]
       (is (= [] (:keys (#'view/curve-state context))))
       (is (= 80.0 (:x (bone (data/sample-pose (#'view/document context) "default" 0.5) "arm")))))))
 
@@ -862,7 +864,7 @@
       (is (identical? tracks (#'view/timeline-tracks context doc)))
       (is (= "stepped" (:interpolation (first (:keys (coll/first-where #(= "other" (:bone %)) (:tracks (first (:animations updated)))))))))
       (is (= "linear" (:interpolation (first (:keys (coll/first-where #(= "arm" (:bone %)) (:tracks (first (:animations updated)))))))))
-      (with-redefs [g/node-value (fn read-document [_ _] doc)]
+      (with-redefs [view/baseline-document (fn read-document [_] doc)]
         (let [graph (#'view/curve-state context)]
           (is (= 2 (count (:channels graph))))
           (is (= 2 (count (set (mapv :property (:channels graph)))))))))
@@ -1502,3 +1504,466 @@
             (is (= id (:selected @state))))
           (is (= doc (g/node-value node :document)))
           (is (= history (:undo @g/*the-system*))))))))
+
+;; Existing weighted meshes remain reachable from the animation inspector.
+;; Switching tools is not a document edit; recomputing weights is one undo step.
+(deftest animate-remesh-and-rebind-entry-test
+  (binding [g/*the-system* (atom (system/make-system {:cache-size 1000}))]
+    (ui/run-now
+      (let [doc (mesh-document true)
+            node (g/make-node! ToolTransactionFixture :document doc)
+            context (assoc (slot-context doc "animate") :resource-node node :status (javafx.scene.control.Label.))
+            panel (javafx.scene.layout.VBox. (into-array javafx.scene.Node (#'view/object-inspector context doc)))
+            rebind (.lookup panel "#skeletal-setup-rebind")]
+        (is (some? (.lookup panel "#skeletal-setup-remesh")))
+        (is (not (.isDisabled rebind)))
+        (.fire ^javafx.scene.control.Button rebind)
+        (is (= {:mode "setup" :tool "weights" :rigging-panel :weights :playing false}
+               (select-keys @(:state context) [:mode :tool :rigging-panel :playing])))
+        (is (= doc (#'view/document context)))
+        (is (= 0.5 (:time @(:state context))))
+        (let [weights (javafx.scene.layout.VBox. (into-array javafx.scene.Node (#'view/weights-inspector context doc)))
+              automatic (.lookup weights "#skeletal-auto-weights")]
+          (is (not (.isDisabled automatic)))
+          (.fire ^javafx.scene.control.Button automatic)
+          (is (not= doc (g/node-value node :document)))
+          (is (= (get-in doc [:slots 0 :attachment :vertices])
+                 (get-in (g/node-value node :document) [:slots 0 :attachment :vertices])))
+          (g/undo! :undo/global)
+          (is (= doc (g/node-value node :document))))))))
+
+;; Never drop unkeyed poses or edit a different attachment through a stale button.
+(deftest mesh-setup-entry-preserves-pending-and-stale-selection-test
+  (ui/run-now
+    (let [doc (mesh-document true)
+          context (assoc (slot-context doc "animate") :status (javafx.scene.control.Label.))
+          invoked (atom false)
+          action (fn open-tool [_] (reset! invoked true))
+          key (:preview-attachment-key (#'view/selected-slot context doc))]
+      (swap! (:state context) assoc :pending-pose {:baseline doc :document doc})
+      (let [before @(:state context)]
+        (#'view/open-mesh-setup! context "mesh" key action)
+        (is (= before @(:state context)))
+        (is (false? @invoked)))
+      (swap! (:state context) dissoc :pending-pose)
+      (#'view/open-mesh-setup! context "mesh" ["default" "another-attachment"] action)
+      (is (false? @invoked))
+      (is (= "animate" (:mode @(:state context))))
+      (#'view/open-mesh-setup! context "mesh" key action)
+      (is (true? @invoked))
+      (is (= doc (#'view/document context))))))
+
+;; Edit Mesh opens existing topology in a real isolated pane without tracing.
+;; Confirm is one graph transaction, cancel is inert, and stale results fail.
+(deftest mesh-topology-entry-and-exit-test
+  (binding [g/*the-system* (atom (system/make-system {:cache-size 1000}))]
+    (let [file (java.io.File/createTempFile "mesh-topology-entry-" ".png")
+          _ (javax.imageio.ImageIO/write (java.awt.image.BufferedImage. 10 10 java.awt.image.BufferedImage/TYPE_INT_ARGB) "png" file)
+          doc (assoc-in (mesh-document true) [:slots 0 :attachment :path] (str "/" (.getName file)))
+          node (g/make-node! ToolTransactionFixture :document doc)
+          context (ui/run-now
+                    (assoc (slot-context doc "animate") :resource-node node
+                           :project-root (str (.getParent file)) :viewport (javafx.scene.layout.StackPane.)
+                           :status (javafx.scene.control.Label.)))
+          open (fn open-preview []
+                 (ui/run-now
+                   (let [panel (javafx.scene.layout.VBox. (into-array javafx.scene.Node (#'view/object-inspector context (#'view/document context))))]
+                     (.fire ^javafx.scene.control.Button (.lookup panel "#skeletal-edit-topology"))
+                     (let [overlay (.lookup (:viewport context) "#skeletal-trace-preview")]
+                       [overlay (ui/user-data overlay :editor.skeletal-animation-trace-view/state)]))))
+          ready (fn await-result [state]
+                  (let [completed (promise)
+                        check (fn check-result [_ _ _ s] (when (and (:result s) (not (:busy s))) (deliver completed true)))]
+                    (add-watch state ::topology-ready check)
+                    (check nil nil nil @state)
+                    (try (is (= true (deref completed 10000 :timeout)))
+                         (finally (remove-watch state ::topology-ready)))))
+          click (fn click-preview-control [overlay id]
+                  (ui/run-now (.fire ^javafx.scene.control.Button (.lookup overlay id))))]
+      (try
+        (swap! (:state context) dissoc :draft)
+        (let [[overlay state] (open)]
+          (ready state)
+          (is (= ["setup" "move"] ((juxt :mode :tool) @(:state context))))
+          (is (true? (:topology-mode @state)))
+          (is (= doc (get-in @state [:result :document])))
+          (is (= 4 (get-in @state [:result :report "vertices"])))
+          (is (= 4 (count (get-in @state [:result :preview :constrained-edges]))))
+          (is (= (get-in doc [:slots 0 :attachment :weights]) (get-in @state [:result :preview :weights])))
+          (click overlay "#skeletal-trace-cancel")
+          (is (= doc (#'view/document context))))
+        (let [[overlay state] (open)]
+          (ready state)
+          (let [revised (smart-mesh/revise-trace (:result @state) "mesh" {:op :insert :point [0.5 0.5]})]
+            (ui/run-now (swap! state assoc :result (assoc revised :proposal-settings (:settings @state)))))
+          (click overlay "#skeletal-trace-confirm")
+          (is (= 5 (quot (count (get-in (#'view/document context) [:slots 0 :attachment :uvs])) 2)))
+          (is (:closed @state))
+          (ui/run-now (g/undo! :undo/global))
+          (is (= doc (#'view/document context))))
+        (let [[overlay state] (open)
+              external (data/update-bone doc "arm" {:rotation 42.0})]
+          (ready state)
+          (ui/run-now (g/transact (g/set-property node :document external)))
+          (click overlay "#skeletal-trace-confirm")
+          (is (not (:closed @state)))
+          (is (= external (#'view/document context)))
+          (click overlay "#skeletal-trace-cancel"))
+        (finally (.delete file))))))
+
+;; Deleting an explicit edge must preserve its endpoints and all deformation
+;; keys; deleting a vertex must remap weights/FFD and undo restores everything.
+(deftest mesh-edge-and-vertex-delete-undo-test
+  (binding [g/*the-system* (atom (system/make-system {:cache-size 1000}))]
+    (ui/run-now
+      (let [base (mesh-document true)
+            doc (-> base
+                    (data/apply-mesh-edit "mesh" (mesh/connect-vertices (:attachment (slot base)) [0 2]))
+                    (data/set-deform-keyframe "default" "mesh" 0.5 (vec (repeat (data/deform-size (:attachment (slot base))) 2.0)) "linear"))
+            node (g/make-node! ToolTransactionFixture :document doc)
+            context (assoc (slot-context doc "setup") :resource-node node :status (javafx.scene.control.Label.))]
+        (swap! (:state context) assoc :tool "mesh" :mesh-edge [0 2] :vertices #{0 2})
+        (#'view/delete-vertices! context)
+        (let [after (g/node-value node :document)]
+          (is (= (get-in doc [:slots 0 :attachment :vertices]) (get-in after [:slots 0 :attachment :vertices])))
+          (is (= (:animations doc) (:animations after)))
+          (is (= [] (get-in after [:slots 0 :attachment :constrained-edges]))))
+        (g/undo! :undo/global)
+        (is (= doc (g/node-value node :document)))
+        (swap! (:state context) assoc :vertices #{1})
+        (#'view/delete-vertices! context)
+        (is (= 6 (count (get-in (g/node-value node :document) [:slots 0 :attachment :vertices]))))
+        (data/validate-document (g/node-value node :document))
+        (g/undo! :undo/global)
+        (is (= doc (g/node-value node :document)))))))
+
+;; Empty slots and omitted Spine region transform fields are valid. Selecting
+;; them must not pass nil to a number field and stop the editor refresh timer.
+(deftest empty-slot-and-default-region-inspector-test
+  (ui/run-now
+    (doseq [attachment [nil {:type "region" :path "/image.png" :width 10.0 :height 10.0}]]
+      (let [doc (data/update-slot (mesh-document false) "mesh" {:attachment attachment})
+            context (slot-context doc "setup")
+            panel (javafx.scene.layout.VBox. (into-array javafx.scene.Node (#'view/entity-inspector-content context doc)))]
+        (is (some? panel))
+        (if attachment
+          (do (is (= "0.000" (.getText ^javafx.scene.control.TextField (.lookup panel "#skeletal-attachment-x"))))
+              (is (= "1.000" (.getText ^javafx.scene.control.TextField (.lookup panel "#skeletal-attachment-scale-x")))))
+          (is (nil? (.lookup panel "#skeletal-attachment-x"))))
+        (is (= doc (#'view/document context)))))))
+
+;; A draw-order row and the same slot below a bone are distinct selections.
+;; Refresh must keep the clicked row, avoid scrolling, and survive a tree rebuild.
+(deftest draw-order-tree-selection-stays-in-branch-test
+  (ui/run-now
+    (let [doc (mesh-document false)
+          tree (javafx.scene.control.TreeView.)
+          c (assoc (slot-context doc "setup") :tree tree)
+          scrolls (atom 0)]
+      (.setSelectionMode (.getSelectionModel tree) javafx.scene.control.SelectionMode/MULTIPLE)
+      (.setOnScrollTo tree (ui/event-handler _ (swap! scrolls inc)))
+      (#'view/refresh-tree! c doc)
+      (let [item (get (:tree-items @(:state c)) [:slot "mesh" :draw-order])]
+        (is (some? item))
+        (.setExpanded (.getParent ^javafx.scene.control.TreeItem item) true)
+        (.clearSelection (.getSelectionModel tree))
+        (.select (.getSelectionModel tree) ^javafx.scene.control.TreeItem item)
+        (#'view/sync-tree-selection! c [(.getValue ^javafx.scene.control.TreeItem item)])
+        (#'view/refresh-tree-selection! c)
+        (is (identical? item (.getSelectedItem (.getSelectionModel tree))))
+        (is (= 0 @scrolls)))
+      (#'view/refresh-tree! c doc)
+      (#'view/refresh-tree-selection! c)
+      (is (true? (:draw-order (.getValue ^javafx.scene.control.TreeItem (.getSelectedItem (.getSelectionModel tree)))))))))
+
+;; Setup reordering preserves existing animation permutations and undoes exactly;
+;; animation mode changes the current key without reordering setup slots.
+(deftest draw-order-edit-and-undo-test
+  (binding [g/*the-system* (atom (system/make-system {:cache-size 1000}))]
+    (ui/run-now
+      (let [base (-> (mesh-document false)
+                     (data/add-slot {:id "second" :bone "arm" :attachment nil})
+                     (data/add-slot {:id "third" :bone "root" :attachment nil}))
+            doc (slots/set-draw-order-keyframe base "default" 0.0 ["third" "mesh" "second"])
+            node (g/make-node! ToolTransactionFixture :document doc)
+            c (assoc (slot-context doc "setup") :resource-node node :status (javafx.scene.control.Label.))
+            order-at (fn order-at [document time]
+                       (mapv :id (:slots (slots/sample-slots document "default" time))))]
+        (swap! (:state c) assoc :tree-selection [[:slot "mesh" :draw-order]])
+        (let [panel (#'view/draw-order-row c "mesh")
+              down ^javafx.scene.control.Button (.lookup panel "#skeletal-tree-order-down-mesh")
+              up ^javafx.scene.control.Button (.lookup panel "#skeletal-tree-order-up-mesh")]
+          (is (.isDisabled up))
+          (.fire down))
+        (let [after (g/node-value node :document)]
+          (is (= ["second" "mesh" "third"] (mapv :id (:slots after))))
+          (is (= ["third" "mesh" "second"] (order-at after 0.0)))
+          (is (= ["third" "mesh" "second"] (order-at (data/read-json (data/write-json after)) 0.0)))
+          (is (= [[:slot "mesh" :draw-order]] (:tree-selection @(:state c)))))
+        (g/undo! :undo/global)
+        (is (= doc (g/node-value node :document)))
+        (swap! (:state c) assoc :mode "animate" :time 0.5 :auto-key true)
+        (#'view/move-draw-order! c "mesh" 1)
+        (let [after (g/node-value node :document)]
+          (is (= (mapv :id (:slots doc)) (mapv :id (:slots after))))
+          (is (= ["third" "second" "mesh"] (order-at after 0.5))))
+        (g/undo! :undo/global)
+        (is (= doc (g/node-value node :document)))))))
+
+;; Real tree mouse events must reorder on release only, retain the draw-order
+;; selection and undo exactly; arrow buttons must not start a row drag.
+(deftest draw-order-row-mouse-drag-test
+  (binding [g/*the-system* (atom (system/make-system {:cache-size 1000}))]
+    (ui/run-now
+      (let [doc (-> (mesh-document false)
+                    (data/add-slot {:id "second" :bone "arm" :attachment nil})
+                    (data/add-slot {:id "third" :bone "root" :attachment nil}))
+            node (g/make-node! ToolTransactionFixture :document doc)
+            tree (javafx.scene.control.TreeView.)
+            c (assoc (slot-context doc "setup") :tree tree :resource-node node
+                     :status (javafx.scene.control.Label.))
+            stage (doto (javafx.stage.Stage.)
+                    (.setScene (javafx.scene.Scene. tree 400 600)) (.show))]
+        (try
+          (view/install-tree-cells! c)
+          (#'view/refresh-tree! c doc)
+          (let [item (get (:tree-items @(:state c)) [:slot "mesh" :draw-order])]
+            (.setExpanded (.getParent ^javafx.scene.control.TreeItem item) true))
+          (.applyCss tree) (.layout tree)
+          (let [source (plorer/one tree "#skeletal-tree-slot-order-mesh")
+                target (plorer/one tree "#skeletal-tree-slot-order-third")
+                start (plorer/point source 0.35 0.5)
+                end (plorer/point target 0.35 0.85)]
+            (plorer/mouse-press! stage start :primary)
+            (plorer/mouse-move! stage end)
+            (is (= doc (g/node-value node :document)))
+            (plorer/mouse-release! stage end :primary)
+            (is (= ["second" "third" "mesh"] (mapv :id (:slots (g/node-value node :document)))))
+            (is (= [[:slot "mesh" :draw-order]] (:tree-selection @(:state c)))))
+          (g/undo! :undo/global)
+          (is (= doc (g/node-value node :document)))
+          (#'view/refresh-tree! c doc)
+          (.applyCss tree) (.layout tree)
+          (let [down (plorer/one tree "#skeletal-tree-order-down-mesh")]
+            (is (not (.isDisabled ^javafx.scene.control.Button down)))
+            (is (< (first (plorer/point down 0.5 0.5)) 400.0))
+            ;; Flush rendering after replacing the virtualized tree root, so
+            ;; picking uses the new cells rather than the previous frame.
+            (.snapshot tree nil nil)
+            (plorer/mouse-click! stage (plorer/point down 0.5 0.5) :primary))
+          (is (= ["second" "mesh" "third"] (mapv :id (:slots (g/node-value node :document)))))
+          (g/undo! :undo/global)
+          (is (= doc (g/node-value node :document)))
+          (finally (.close stage)))))))
+
+;; Properties mesh actions, Weights operation buttons, and Weights display
+;; toggles render crisp vector graphics with tooltips and update UI state
+;; without mutating the document.
+(deftest inspector-icon-buttons-and-weight-toggles-test
+  (ui/run-now
+    (let [doc (mesh-document true)
+          context (slot-context doc "setup")
+          _ (swap! (:state context) assoc :vertex 0 :vertices #{0})
+          prop-root (javafx.scene.layout.VBox.
+                      (into-array javafx.scene.Node (#'view/object-inspector context doc)))]
+      (doseq [id ["edit-topology" "smart-mesh" "auto-rig" "restore-image" "open-weights"]]
+        (let [^javafx.scene.control.Button control (.lookup prop-root (str "#skeletal-" id))]
+          (is (some? (.getGraphic control)) id)
+          (is (= "" (.getText control)) id)
+          (is (some? (.getTooltip control)) id)))
+      (swap! (:state context) assoc :rigging-panel :weights :tool "weights")
+      (let [weight-root (javafx.scene.layout.VBox.
+                          (into-array javafx.scene.Node (#'view/weights-inspector context doc)))]
+        (doseq [id ["auto-weights" "smooth-weights" "prune-weights" "weld-weights" "update-bindings"
+                    "copy-weights" "paste-weights" "swap-weights"]]
+          (let [^javafx.scene.control.Button control (.lookup weight-root (str "#skeletal-" id))]
+            (is (some? (.getGraphic control)) id)
+            (is (= "" (.getText control)) id)
+            (is (some? (.getTooltip control)) id)))
+        (let [^javafx.scene.control.ToggleButton overlay (.lookup weight-root "#skeletal-weight-overlay")]
+          (is (some? (.getGraphic overlay)))
+          (is (= "" (.getText overlay)))
+          (is (false? (.isSelected overlay)))
+          (.fire overlay)
+          (is (true? (:weight-overlay @(:state context))))
+          (is (= doc (#'view/document context))))))))
+
+;; Spine Tree hierarchy pane renders header controls (filter, expand, collapse,
+;; lock), search box with dynamic clear button, official Spine top-level group
+;; ordering, filter toggling, and bottom quick-action icon buttons.
+(deftest spine-tree-hierarchy-controls-and-filters-test
+  (ui/run-now
+    (let [doc (-> (mesh-document false)
+                  (data/add-slot {:id "second" :bone "arm" :attachment nil}))
+          tree (javafx.scene.control.TreeView.)
+          search (doto (javafx.scene.control.TextField.) (.setId "skeletal-tree-search"))
+          context (assoc (slot-context doc "setup") :tree tree)
+          {:keys [pane setup-controls]} (#'view/build-hierarchy-pane (constantly context) context (:state context) tree search)]
+      (#'view/refresh-tree! context doc)
+      (doseq [id ["tree-filter" "tree-expand" "tree-collapse" "tree-lock"
+                  "tree-new-bone" "tree-attach-image" "tree-new-constraint"
+                  "tree-new-event" "tree-new-animation" "tree-delete"]]
+        (let [^javafx.scene.control.Labeled control (.lookup pane (str "#skeletal-" id))]
+          (is (some? control) id)
+          (is (some? (.getGraphic control)) id)
+          (is (some? (.getTooltip control)) id)))
+      (is (= 4 (count setup-controls)))
+      (let [root (.getRoot tree)
+            groups (filterv #(= :group (:kind (.getValue ^javafx.scene.control.TreeItem %)))
+                            (.getChildren root))]
+        (is (= [:constraints :draw-order :events :animations :skins]
+               (mapv #(:group-kind (.getValue ^javafx.scene.control.TreeItem %)) groups))))
+      ;; Expand all / Collapse all buttons
+      (.fire ^javafx.scene.control.Button (.lookup pane "#skeletal-tree-expand"))
+      (is (every? #(.isExpanded ^javafx.scene.control.TreeItem %) (.getChildren (.getRoot tree))))
+      (.fire ^javafx.scene.control.Button (.lookup pane "#skeletal-tree-collapse"))
+      (is (every? #(not (.isExpanded ^javafx.scene.control.TreeItem %)) (.getChildren (.getRoot tree))))
+      ;; Tree lock toggle
+      (let [^javafx.scene.control.ToggleButton lock (.lookup pane "#skeletal-tree-lock")]
+        (is (false? (boolean (:tree-locked @(:state context)))))
+        (.fire lock)
+        (is (true? (:tree-locked @(:state context)))))
+      ;; Search clear button visibility and reset
+      (let [^javafx.scene.control.Button clear (.lookup pane "#skeletal-tree-search-clear")]
+        (is (false? (.isVisible clear)))
+        (.setText search "arm")
+        (is (true? (.isVisible clear)))
+        (.fire clear)
+        (is (= "" (.getText search)))
+        (is (false? (.isVisible clear))))
+      ;; Tree filters exclude hidden categories
+      (swap! (:state context) assoc :tree-filters #{:events :skins})
+      (#'view/refresh-tree! context doc)
+      (let [groups (filterv #(= :group (:kind (.getValue ^javafx.scene.control.TreeItem %)))
+                            (.getChildren (.getRoot tree)))]
+        (is (= [:constraints :draw-order :animations]
+               (mapv #(:group-kind (.getValue ^javafx.scene.control.TreeItem %)) groups)))))))
+
+;; Spine Tree visibility dots hide bones (and descendants) or slots in the
+;; viewport without mutating the document; attachment toggle and Setup-mode
+;; reparenting / slot reassignment record single-step undoable edits and reject
+;; hierarchy cycles.
+(deftest spine-tree-visibility-and-reparenting-test
+  (binding [g/*the-system* (atom (system/make-system {:cache-size 1000}))]
+    (ui/run-now
+      (let [doc (-> (mesh-document false)
+                    (data/add-bone {:id "hand" :parent "arm" :x 30.0 :length 20.0})
+                    (data/add-slot {:id "hand_slot" :bone "hand" :attachment nil}))
+            node (g/make-node! ToolTransactionFixture :document doc)
+            tree (javafx.scene.control.TreeView.)
+            context (assoc (slot-context doc "setup") :tree tree :resource-node node
+                           :project-root (java.io.File. ".") :images (atom {})
+                           :status (javafx.scene.control.Label.))]
+        (swap! (:state context) assoc :zoom 1.0 :pan-x 0.0 :pan-y 0.0)
+        ;; Visibility dots hide bone + descendants or individual slots without mutating document
+        (let [visible-slot-ids (fn visible-slot-ids []
+                                 (let [sampled (#'view/sampled-slots context doc)
+                                       evaluated {:bones (:bones doc)
+                                                  :transforms (data/world-transforms (:bones doc))}]
+                                   (into #{} (comp (remove :marker) (map :id))
+                                         (#'view/render-slots context doc sampled evaluated))))]
+          (is (= #{"mesh"} (visible-slot-ids)))
+          (#'view/toggle-bone-visibility! context "arm")
+          (is (= #{"arm" "hand"} (#'view/hidden-bone-ids doc (:hidden-bones @(:state context)))))
+          (is (= #{} (visible-slot-ids)))
+          (is (= doc (g/node-value node :document)))
+          (#'view/toggle-bone-visibility! context "arm")
+          (is (= #{"mesh"} (visible-slot-ids)))
+          (#'view/toggle-slot-visibility! context "mesh")
+          (is (= #{} (visible-slot-ids)))
+          (#'view/toggle-slot-visibility! context "mesh")
+          (is (= #{"mesh"} (visible-slot-ids))))
+        ;; Attachment dot toggles active setup attachment and undoes cleanly
+        (let [attachment-name (get-in (first (:slots doc)) [:attachment :name])]
+          (#'view/toggle-tree-attachment! context {:kind :attachment :slot "mesh" :id attachment-name})
+          (is (nil? (:attachment (first (:slots (g/node-value node :document))))))
+          (g/undo! :undo/global)
+          (is (= doc (g/node-value node :document))))
+        ;; Cycle reparenting (arm -> hand) is rejected
+        (#'view/reparent-bone! context "arm" "hand")
+        (is (= "root" (:parent (some #(when (= "arm" (:id %)) %) (:bones (g/node-value node :document))))))
+        ;; Valid reparenting (hand -> root) updates and undoes cleanly
+        (#'view/reparent-bone! context "hand" "root")
+        (is (= "root" (:parent (some #(when (= "hand" (:id %)) %) (:bones (g/node-value node :document))))))
+        (g/undo! :undo/global)
+        (is (= doc (g/node-value node :document)))
+        ;; Slot reassignment to another bone updates and undoes cleanly
+        (#'view/move-slot-to-bone! context "hand_slot" "root")
+        (is (= "root" (:bone (some #(when (= "hand_slot" (:id %)) %) (:slots (g/node-value node :document))))))
+        (g/undo! :undo/global)
+        (is (= doc (g/node-value node :document)))))))
+
+;; A resource sync replaces graph nodes while the JavaFX tab and event closures
+;; survive. Reads, writes and undo must follow the view's new connection.
+(deftest resource-reload-follows-view-connection-test
+  (binding [g/*the-system* (atom (system/make-system {:cache-size 1000}))]
+    (let [before (rig)
+          after (data/update-bone before "arm" {:x 123.0})
+          old (g/make-node! ToolTransactionFixture :document before)
+          view-node (g/make-node! view/SkeletalAnimationView)
+          state (atom {:view-node view-node :bound-resource-node old :mode "setup"})
+          context {:resource-node old :state state}]
+      (g/transact (g/connect old :_node-id view-node :resource-node))
+      (is (= before (#'view/document context)))
+      (g/transact (g/delete-node old))
+      (is (nil? (#'view/current-resource-node context)))
+      (is (nil? (#'view/refresh! context 0.0)))
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"reloaded"
+                            (#'view/commit! context before)))
+      (let [replacement (g/make-node! ToolTransactionFixture :document after)]
+        (g/transact (g/connect replacement :_node-id view-node :resource-node))
+        (is (= replacement (#'view/synchronize-resource! context)))
+        (is (= after (#'view/document context)))
+        (#'view/commit! context before)
+        (is (= before (g/node-value replacement :document)))
+        (g/undo! :undo/global)
+        (is (= after (g/node-value replacement :document)))
+        (g/transact (g/delete-node view-node))
+        (is (nil? (#'view/current-resource-node context)))))))
+
+;; Input is ignored while disconnected; reconnect cancels stale drag input and
+;; retains its draft without overwriting the replacement resource or its undo.
+(deftest resource-reload-input-and-draft-test
+  (binding [g/*the-system* (atom (system/make-system {:cache-size 1000}))]
+    (ui/run-now
+      (let [doc (rig)
+            old (g/make-node! ToolTransactionFixture :document doc)
+            view-node (g/make-node! view/SkeletalAnimationView)
+            host (javafx.scene.layout.AnchorPane.)
+            root (javafx.scene.layout.VBox.)
+            button (javafx.scene.control.Button.)
+            canvas (javafx.scene.canvas.Canvas.)
+            clicks (atom 0)
+            keys (atom 0)
+            queued (atom {:event :stale})
+            state (atom {:view-node view-node :bound-resource-node old :draft doc :drag {:doc doc}})
+            context {:resource-node old :state state :root root :canvas canvas}]
+        (.add (.getChildren host) root)
+        (.add (.getChildren root) button)
+        (.addEventFilter root javafx.scene.input.KeyEvent/KEY_PRESSED
+          (ui/event-handler _ (swap! keys inc)))
+        (.setOnAction button (ui/event-handler _ (swap! clicks inc)))
+        (ui/user-data! canvas :editor.skeletal-animation-view/drag-input queued)
+        (#'view/install-resource-guard! context)
+        (g/transact (g/connect old :_node-id view-node :resource-node))
+        (.fire button)
+        (is (= 1 @clicks))
+        (g/transact (g/delete-node old))
+        (.fire button)
+        (javafx.event.Event/fireEvent
+          button (javafx.scene.input.KeyEvent.
+                   javafx.scene.input.KeyEvent/KEY_PRESSED "" ""
+                   javafx.scene.input.KeyCode/SPACE false false false false))
+        (is (zero? @keys))
+        (is (= 1 @clicks))
+        (let [replacement (g/make-node! ToolTransactionFixture :document doc)]
+          (g/transact (g/connect replacement :_node-id view-node :resource-node))
+          (let [history (:undo @g/*the-system*)]
+            (.fire button)
+            (is (= 2 @clicks))
+            (is (nil? (:drag @state)))
+            (is (nil? (:draft @state)))
+            (is (nil? @queued))
+            (is (= doc (get-in @state [:interrupted-resource-edit :draft])))
+            (is (= doc (g/node-value replacement :document)))
+            (is (= history (:undo @g/*the-system*)))))))))

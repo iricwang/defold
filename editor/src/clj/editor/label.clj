@@ -179,6 +179,29 @@
     :material (resource/resource->proj-path material)
     :font-size font-size))
 
+(defn- rect-line-data [pivot size]
+  (let [[w h _] size
+        offset (pivot-offset pivot size)]
+    (mapv conj (apply concat (take 4 (partition 2 1 (cycle (geom/transl offset [[0 0] [w 0] [w h] [0 h]]))))) (repeat 0))))
+
+(defn- preview-label-outline-renderable [visibility-aabb user-data prop-kw->override-value]
+  (if (:arc-active user-data)
+    [visibility-aabb user-data]
+    (let [size (or (:size prop-kw->override-value) (:size user-data))
+          pivot (or (:pivot prop-kw->override-value) (:pivot user-data))]
+      (if (and size pivot)
+        (let [[min-x min-y] (pivot-offset pivot size)
+              [width height] size
+              next-aabb (geom/coords->aabb [min-x min-y 0.0]
+                                           [(+ (double min-x) (double width))
+                                            (+ (double min-y) (double height))
+                                            0.0])]
+          [next-aabb (assoc user-data
+                       :size size
+                       :pivot pivot
+                       :line-data (rect-line-data pivot size))])
+        [visibility-aabb user-data]))))
+
 (g/defnk produce-scene
   [_node-id aabb size gpu-texture material-shader blend-mode pivot text-data arc-data arc-active]
   (let [scene {:node-id _node-id
@@ -189,11 +212,9 @@
         texture-recip-uniform (some-> font-map font/get-texture-recip-uniform)
         material-shader (assoc-in material-shader [:uniforms "texture_size_recip"] texture-recip-uniform)]
     (if text-data
-      (let [[w h _] size
-            offset (pivot-offset pivot size)
-            lines (if arc-active
+      (let [lines (if arc-active
                     (:line-data arc-data)
-                    (mapv conj (apply concat (take 4 (partition 2 1 (cycle (geom/transl offset [[0 0] [w 0] [w h] [0 h]]))))) (repeat 0)))]
+                    (rect-line-data pivot size))]
         (assoc scene :renderable {:render-fn render-tris
                                   :tags #{:text}
                                   :batch-key {:blend-mode blend-mode :gpu-texture gpu-texture :material-shader material-shader}
@@ -207,10 +228,14 @@
                :children [(cond-> {:node-id _node-id
                                    :aabb aabb
                                    :renderable {:render-fn render-lines
+                                                :preview-fn preview-label-outline-renderable
                                                 :tags #{:text :outline}
                                                 :batch-key ::outline
                                                 :user-data {:line-data lines
-                                                            :selected-line-data (:selected-line-data arc-data)}
+                                                            :selected-line-data (:selected-line-data arc-data)
+                                                            :size size
+                                                            :pivot pivot
+                                                            :arc-active arc-active}
                                                 :passes [pass/outline]}}
                             arc-active
                             (assoc :selection-id _node-id))]))

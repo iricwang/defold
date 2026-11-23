@@ -132,5 +132,41 @@ class TraceTests(unittest.TestCase):
         self.assertEqual(0, sparse['report']['clipped_pixels'])
         self.assertTrue(Polygon(sparse['points']).is_valid)
 
+    # High detail must preserve curved shape, not a quota of pixel stair steps.
+    # Uniform resampling must not immediately reinsert the removed vertices.
+    def test_smooth_curve_high_detail_is_adaptive(self):
+        image = Image.new('RGBA', (360, 272))
+        ImageDraw.Draw(image).rounded_rectangle((10, 15, 350, 260), 60, fill='white')
+        self.save(image)
+        result = trace.trace(self.path, {'detail': 77, 'concavity': 6, 'refinement': 0,
+                                        'uniform-percent': 2})
+        report = result['report']
+        self.assertLessEqual(report['vertices'], 48)
+        self.assertLess(report['adaptive_vertices'], report['outer_hull_vertices']/2)
+        self.assertLessEqual(report['uniform_added_vertices'], 4)
+        self.assertEqual(0, report['clipped_pixels'])
+        self.assertLessEqual(report['outline_error_px'], 4)
+        self.assertEqual(report['vertices']-2, report['triangles'])
+
+    # Coverage-safe simplification may move vertices outward, but never cut
+    # the original smooth silhouette or exceed the requested added-area budget.
+    def test_adaptive_outline_coverage(self):
+        original = Polygon([(100+80*math.cos(i*math.tau/240),
+                             100+60*math.sin(i*math.tau/240)) for i in range(240)])
+        result = trace.adaptive_outline(original, original, 77, 0, .1, 200, 200)
+        self.assertTrue(result.is_valid)
+        self.assertTrue(result.covers(original))
+        self.assertLess(len(result.exterior.coords), 80)
+        self.assertLessEqual(result.area, original.area*1.1)
+        self.assertTrue(all(0 <= x <= 200 and 0 <= y <= 200 for x,y in result.exterior.coords))
+
+    # A thin notch with a zero expansion budget must fall back unchanged rather
+    # than bridge the gap, erase the tip, or return an invalid/undersized hull.
+    def test_adaptive_sharp_shape_falls_back(self):
+        original = Polygon([(0,0),(100,0),(100,100),(51,100),(51,4),
+                            (49,4),(49,100),(0,100)])
+        result = trace.adaptive_outline(original, original, 0, 100, 0, 100, 100)
+        self.assertEqual(original, result)
+
 if __name__ == '__main__':
     unittest.main()

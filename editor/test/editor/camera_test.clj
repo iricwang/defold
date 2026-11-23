@@ -119,6 +119,33 @@
           norm-fwd (doto (Vector3d. forward) (.normalize))]
       (is (> (.dot norm-disp norm-fwd) 0.99)))))
 
+;; Rotating a zoomed orthographic view keeps its subject centered.
+(deftest orthographic-orbit-preserves-framing
+  (let [camera (c/make-camera :orthographic identity {:fov-x 8.0 :fov-y 8.0})
+        viewport (t/->Region 0 100 0 100)
+        focus (c/camera-focus-point camera)
+        rotated (#'c/orbit camera 0.6 -0.3)]
+    (is (not= (:rotation camera) (:rotation rotated)))
+    (is (= (c/camera-projection-matrix camera) (c/camera-projection-matrix rotated)))
+    (is (.epsilonEquals (c/camera-project camera viewport focus)
+                        (c/camera-project rotated viewport focus)
+                        1.0e-8))))
+
+;; WASD must visibly translate a rotated orthographic view at its current zoom.
+(deftest orthographic-free-camera-screen-motion
+  (let [camera (assoc (c/tumble (c/make-camera :orthographic) 120.0 -30.0)
+                 :fov-y 80.0 :focus-distance 0.0)
+        shortcuts {:forward #{:w} :left #{:a} :backward #{:s} :right #{:d}}]
+    (doseq [[key axis sign] [[:w (c/camera-up-vector camera) 1.0]
+                             [:s (c/camera-up-vector camera) -1.0]
+                             [:d (c/camera-right-vector camera) 1.0]
+                             [:a (c/camera-right-vector camera) -1.0]]]
+      (let [dir (#'c/free-camera-move-direction #{key} shortcuts camera false)
+            moved (#'c/wasd-move (Vector3d.) camera dir 5.0 0.016)
+            delta (doto (Vector3d. ^Point3d (:position moved)) (.sub ^Point3d (:position camera)))]
+        (is (pos? (* sign (.dot delta axis))))
+        (is (= (c/camera-projection-matrix camera) (c/camera-projection-matrix moved)))))))
+
 (deftest wasd-move-decelerates-when-no-target-direction
   (let [camera (c/make-camera :perspective)
         camera (assoc camera :focus-distance 100.0)

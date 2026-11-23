@@ -705,8 +705,10 @@
           (when (and (.isPrimaryButtonDown ^MouseEvent event)
                      (< (.getY (.sceneToLocal ^Node drag-handle (.getSceneX ^MouseEvent event) (.getSceneY ^MouseEvent event))) 28.0)
                      (nil? (ui/closest-node-where #(or (instance? javafx.scene.control.ButtonBase %)
+                                                       (instance? javafx.scene.control.ChoiceBox %)
                                                        (instance? javafx.scene.control.ComboBoxBase %)
-                                                       (instance? javafx.scene.control.TextInputControl %)) (.getTarget event))))
+                                                       (instance? javafx.scene.control.TextInputControl %)
+                                                       (.contains (.getStyleClass ^Node %) "ext-combo-box")) (.getTarget event))))
             (start-drag! manager id (.getScreenX ^MouseEvent event) (.getScreenY ^MouseEvent event))))))
     (ui/user-data! slot ::float! (if window-only
                                    (fn show-dedicated-window [_x _y] (show-window! manager id))
@@ -801,8 +803,10 @@
                                  (< (.getY (.sceneToLocal body (.getSceneX ^MouseEvent event) (.getSceneY ^MouseEvent event))) 28.0)
                                  (nil? (ui/closest-node-where
                                          #(or (instance? javafx.scene.control.ButtonBase %)
+                                              (instance? javafx.scene.control.ChoiceBox %)
                                               (instance? javafx.scene.control.ComboBoxBase %)
-                                              (instance? javafx.scene.control.TextInputControl %))
+                                              (instance? javafx.scene.control.TextInputControl %)
+                                              (.contains (.getStyleClass ^Node %) "ext-combo-box"))
                                          (.getTarget event))))
                         (collapse-game!)
                         (.consume event)))]

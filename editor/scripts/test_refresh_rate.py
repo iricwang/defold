@@ -37,6 +37,13 @@ public class RefreshRateCheck {
             System.out.println("native-display-query-ok");
             return;
         }
+        if (args[0].equals("--pipeline")) {
+            Properties p = new Properties();
+            if (!args[2].equals("-")) p.setProperty("prism.order", args[2]);
+            Main.configureGraphicsPipeline(p, args[1]);
+            System.out.println(p.getProperty("prism.order", "-"));
+            return;
+        }
         Properties p = new Properties();
         if (!args[0].equals("-")) p.setProperty("javafx.animation.framerate", args[0]);
         if (!args[1].equals("-")) p.setProperty("javafx.animation.pulse", args[1]);
@@ -89,6 +96,26 @@ public class RefreshRateCheck {
     # Preserve independent explicit settings rather than silently replacing user tuning.
     def test_two_overrides(self):
         self.check_rates('120,240', [75], animation='120', pulse='240')
+
+    def check_pipeline(self, expected, os_name, prism_order='-'):
+        result = subprocess.run([self.java, '-cp', self.directory.name + os.pathsep + str(self.jna),
+                                 'com.defold.editor.RefreshRateCheck', '--pipeline', os_name, prism_order],
+                                check=True, capture_output=True, text=True)
+        self.assertEqual(expected, result.stdout.strip())
+
+    # macOS defaults away from JavaFX 27's Metal pipeline so PopupWindow controls render reliably (JDK-8371781).
+    def test_macos_graphics_pipeline_default(self):
+        self.check_pipeline('es2,sw', 'Mac OS X')
+
+    # Explicit prism.order overrides (for debugging or headless SW tests) must be preserved on macOS.
+    def test_macos_graphics_pipeline_override(self):
+        self.check_pipeline('mtl', 'Mac OS X', 'mtl')
+        self.check_pipeline('sw', 'Mac OS X', 'sw')
+
+    # Non-macOS hosts keep JavaFX's platform default pipeline order untouched.
+    def test_non_macos_graphics_pipeline_untouched(self):
+        self.check_pipeline('-', 'Windows 11')
+        self.check_pipeline('-', 'Linux')
 
 
 if __name__ == '__main__':

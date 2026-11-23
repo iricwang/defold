@@ -313,3 +313,25 @@
                           (+ 1.0 (- (.getHeight item) (.getTop (.getInsets item)) (.getBottom (.getInsets item))))))))
               (.hide choice)))
           (finally (.hide window)))))))
+
+;; Skin list selection activates the chosen skin directly, and skin toolbar
+;; commands render as graphic-only icon buttons with tooltips and accessible labels.
+(deftest skin-list-selection-and-icon-buttons-test
+  (ui/run-now
+    (let [document (atom (-> (rig)
+                             (attachments/create-skin "armor")
+                             (attachments/create-skin "casual")
+                             (data/select-skin "default")))
+          root (skin-pane document "setup")
+          skin-list ^javafx.scene.control.ListView (.lookup root "#skeletal-skin-list")]
+      (is (= ["default" "armor" "casual"] (vec (.getItems skin-list))))
+      (is (= "default" (.getSelectedItem (.getSelectionModel skin-list))))
+      (doseq [id ["skin-new" "copy-skin" "skin-delete"]]
+        (let [^Button control (.lookup root (str "#skeletal-" id))]
+          (is (some? (.getGraphic control)))
+          (is (= "" (.getText control)))
+          (is (some? (.getTooltip control)))
+          (is (pos? (count (.getAccessibleText control))))))
+      (let [^Object target "armor"]
+        (.select (.getSelectionModel skin-list) target))
+      (is (= "armor" (:active-skin @document))))))

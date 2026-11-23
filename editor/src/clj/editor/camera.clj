@@ -546,9 +546,8 @@
     (assoc (camera-move camera (.x delta) (.y delta) (.z delta))
       :focus-point (doto focus (.add delta)))))
 
-(defn tumble [^Camera camera ^double dx ^double dy]
-  (let [rate 0.005
-        focus ^Vector4d (:focus-point camera)
+(defn- orbit [^Camera camera ^double yaw ^double pitch]
+  (let [focus ^Vector4d (:focus-point camera)
         delta ^Vector4d (doto (Vector4d. ^Point3d (:position camera))
                           (.sub focus))
         q-delta ^Quat4d (doto (Quat4d.)
@@ -561,13 +560,13 @@
                       (.set r)
                       (.transpose))
         q2 ^Quat4d (doto (Quat4d.)
-                     (.set (AxisAngle4d. 1.0 0.0 0.0 (* dy rate))))
+                     (.set (AxisAngle4d. 1.0 0.0 0.0 pitch)))
         y-axis ^Vector4d (doto (Vector4d.))
         q1 ^Quat4d (doto (Quat4d.))]
     (.mul q-delta inv-r q-delta)
     (.mul q-delta r)
     (.getColumn m 1 y-axis)
-    (.set q1 (AxisAngle4d. (.x y-axis) (.y y-axis) (.z y-axis) (* dx rate)))
+    (.set q1 (AxisAngle4d. (.x y-axis) (.y y-axis) (.z y-axis) yaw))
     (.mul q1 q2)
     (.normalize q1)
     (.mul r q1)
@@ -583,6 +582,9 @@
       :position (Point3d. (.x delta) (.y delta) (.z delta))
       :rotation r
       :mode-2d false)))
+
+(defn tumble [^Camera camera ^double dx ^double dy]
+  (orbit camera (* dx 0.005) (* dy 0.005)))
 
 (def ^:private default-3d-tumble
   "The tumble realign-camera applies when toggling out of 2D mode."
@@ -977,7 +979,8 @@
     (.normalize target-dir))
 
   (let [focus-distance (:focus-distance camera)
-        final-speed (* ^double speed ^double focus-distance 0.1)]
+        move-scale (if (= :orthographic (:type camera)) (:fov-y camera) focus-distance)
+        final-speed (* ^double speed ^double move-scale 0.1)]
     (.scale target-dir final-speed)
 
     (let [diff (doto (Vector3d. target-dir) (.sub free-cam-velocity))
@@ -1081,10 +1084,7 @@
     ;; NOTE: If the dolly is animating, this prevents funkiness
     (reset-dolly! camera-node)
     (.requestFocus image-view)
-    (let [local-camera (g/node-value camera-node :local-camera)
-          current-camera (cond-> local-camera
-                           (= :orthographic (:type local-camera))
-                           (camera-orthographic->perspective (perspective-fov-y camera-node)))
+    (let [current-camera (g/node-value camera-node :local-camera)
           [pitch yaw _] (math/quat->euler (:rotation current-camera))
           focus-distance (.distance ^Point3d (:position current-camera) (camera-focus-point current-camera))
           bounds (.localToScreen image-view (.getBoundsInLocal image-view))
@@ -1096,7 +1096,7 @@
       (i/start-mouse-capture center-x center-y)
       (g/transact
         {:undoable false}
-        (g/set-property camera-node :local-camera (assoc current-camera :focus-distance focus-distance)))
+        (g/set-property camera-node :local-camera (assoc current-camera :mode-2d false :focus-distance focus-distance)))
       (g/user-data-swap! camera-node ::camera-state assoc
         :free-cam-mode true
         :free-cam-velocity (Vector3d. 0.0 0.0 0.0)
@@ -1275,8 +1275,15 @@
         [view-x view-y last-x last-y]))
     [view-x view-y last-x last-y]))
 
-(defn- compute-target-dir [pressed-keys free-cam-shortcuts camera-forward camera-right camera-up]
-  (let [target-dir (Vector3d.)
+(defn- free-camera-move-direction [pressed-keys free-cam-shortcuts camera walking-mode]
+  (let [forward-dir (camera-forward-vector camera)
+        ;; Orthographic depth motion has no visible screen displacement.
+        [camera-forward camera-up] (cond
+                                     (= :orthographic (:type camera)) [(camera-up-vector camera) forward-dir]
+                                     walking-mode [(Vector3d. (.x forward-dir) 0.0 (.z forward-dir)) vector3-up]
+                                     :else [forward-dir (camera-up-vector camera)])
+        camera-right (camera-right-vector camera)
+        target-dir (Vector3d.)
         {:keys [forward left backward right down up]} free-cam-shortcuts]
     (when (contains-key-code? pressed-keys forward)  (.add target-dir camera-forward))
     (when (contains-key-code? pressed-keys backward) (.sub target-dir camera-forward))
@@ -1301,22 +1308,20 @@
                                      :else 1.0))
                        (double (prefs/get prefs prefs-key-move-speed)))
               walking-mode (prefs/get prefs prefs-key-walking-mode)
-              camera-forward (camera-forward-vector current-camera)
-              camera-forward (if walking-mode
-                               (Vector3d. (.x camera-forward) 0.0 (.z camera-forward))
-                               camera-forward)
-              camera-right (camera-right-vector current-camera)
-              camera-up (if walking-mode
-                          vector3-up
-                          (camera-up-vector current-camera))
               look-sensitivity (double (prefs/get prefs prefs-key-look-speed))
               mouse-delta (i/poll-mouse-delta)
               dx (- (if mouse-delta (.dx mouse-delta) 0.0))
               dy (if mouse-delta (.dy mouse-delta) 0.0)
               dy (if (prefs/get prefs prefs-key-invert-y) dy (- dy))
-              [camera camera-state] (look-rotation camera-state current-camera dx dy look-sensitivity dt)
+              [camera camera-state] (if (= :orthographic (:type current-camera))
+                                      [(cond-> current-camera
+                                         (or (not (zero? dx)) (not (zero? dy)))
+                                         (orbit (Math/toRadians (* dx look-sensitivity))
+                                                (Math/toRadians (* dy look-sensitivity))))
+                                       camera-state]
+                                      (look-rotation camera-state current-camera dx dy look-sensitivity dt))
               free-cam-shortcuts (g/node-value self :free-cam-shortcuts evaluation-context)
-              target-dir (compute-target-dir pressed-keys free-cam-shortcuts camera-forward camera-right camera-up)
+              target-dir (free-camera-move-direction pressed-keys free-cam-shortcuts camera walking-mode)
               final-camera (wasd-move (:free-cam-velocity camera-state) camera target-dir speed dt)]
           (g/user-data-swap! self ::camera-state merge camera-state)
           (when (not= final-camera current-camera)

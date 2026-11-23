@@ -9,7 +9,7 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         raise ValueError('Editor redirects are not permitted')
 
 def call(project, endpoint, body):
-    if endpoint not in ('snapshot', 'edit', 'history'):
+    if endpoint not in ('snapshot', 'edit', 'history', 'selection', 'selection/edit'):
         raise ValueError('Unsupported editor operation')
     internal = Path(project) / '.internal'
     discovery_path = internal / 'photocraft/editor-adapter.json'

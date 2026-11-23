@@ -640,3 +640,11 @@ qa.ack("login_submitted", {screen = self.screen})
 本机验证：未保存编辑产生 2862 个像素差异，撤销恢复后差异为 0，源文件哈希不变。
 
 新增回归：`test_advanced.py`（几何、冲突、内容缓存、关联回执），`test_layout_runtime.py`（同帧动态像素对照、裁剪、错误回执/过期节点、横竖屏标注）。
+
+### 修改编辑器中选中的场景物体
+
+在已注册项目的 Defold 场景视图中选中物体，调用 `defold_editor_selection(project_id)`。返回当前资源路径、选中物体的名称、会话内引用 `ref` 和可用属性 `values`。位置、欧拉角（度）和缩放均为局部坐标。多选时每个物体有独立的引用和属性。
+
+调用 `defold_editor_selection_edit`，传入读到的 `path`、`editorSessionId`，将 `editorGraphRevision` 和 `historyRevision` 分别作为 `expectedRevision`、`expectedHistory`，并指定唯一的 `operation_id`。例如，向右移动 10 个单位时，先读取目标的 `position`，将 X 加 10，保留 Y、Z，再提交 `{"ref":"读取到的引用","property":"position","value":[新X,Y,Z]}`。一次请求中的全部修改共用一步原生撤销。结果返回实际属性，可再次读取选区核对。修改留在编辑器，由用户保存。
+
+选区、活动视图、属性或历史发生冲突时，重新读取并确认目标。撤销也可用 `defold_editor_history`，传入修改结果的版本信息和原操作的 `transactionId`。

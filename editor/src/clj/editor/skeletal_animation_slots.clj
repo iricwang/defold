@@ -609,6 +609,24 @@
                                  (assoc-in source (conj path property) frames)
                                  (update-in source path dissoc property)))))))
 
+(defn reorder-setup-slots
+  "Reorder setup slots, retaining the absolute order of existing animation keys."
+  [document slot-ids]
+  (data/validate-document document)
+  (let [by-id (coll/into-> (:slots document) {} (map (juxt :id identity)))
+        _ (require-value! (and (vector? slot-ids) (= (count by-id) (count slot-ids))
+                               (= (set (coll/keys by-id)) (set slot-ids)))
+                          "Draw order must contain every slot exactly once.")
+        reordered (assoc document :slots (mapv by-id slot-ids))
+        source (reduce (fn reencode-order [source animation]
+                         (let [keys (:keys (draw-order-track document (:id animation)))]
+                           (if (pos? (count keys))
+                             (assoc-in source ["animations" (:id animation) "drawOrder"]
+                                       (mapv #(encoded-draw-order reordered %) keys))
+                             source)))
+                       (source-data document) (:animations document))]
+    (assoc reordered :spine-source (json/write-str source))))
+
 (defn set-draw-order-keyframe [document animation-id time slot-ids]
   (data/validate-document document)
   (valid-time! time)

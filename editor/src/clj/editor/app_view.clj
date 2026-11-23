@@ -594,8 +594,8 @@
 
 (handler/defhandler :scene.select-gui-rect-tool :workbench
   (active? [app-view evaluation-context]
-    (when-let [r (g/node-value app-view :active-resource evaluation-context)]
-      (= "gui" (resource/type-ext r))))
+    (when-let [view (g/node-value app-view :active-view evaluation-context)]
+      (g/has-property? (g/node-type* view) :animation-preview-active)))
   (enabled? [app-view evaluation-context]
     (when-let [view (g/node-value app-view :active-view evaluation-context)]
       (and (g/has-property? (g/node-type* view) :animation-preview-active)

@@ -36,6 +36,7 @@
             [editor.gl.vertex2 :as vtx]
             [editor.graph-util :as gu]
             [editor.grid :as grid]
+            [editor.gui-layout :as gui-layout]
             [editor.handler :as handler]
             [editor.input :as i]
             [editor.keymap :as keymap]
@@ -1571,10 +1572,13 @@
         world-dir  (doto (screen->world camera viewport (doto (Vector3d. screen-pos) (.setZ 1)))
                      (.sub world-pos)
                      (.normalize))]
-    (assoc action
-      :screen-pos screen-pos
-      :world-pos world-pos
-      :world-dir world-dir)))
+    (cond-> (assoc action :screen-pos screen-pos :world-pos world-pos :world-dir world-dir)
+      (and (= :mouse-pressed (:type action))
+           (= :orthographic (:type camera))
+           (= :scene.camera.free-look (mouse-binding/command-for-action ::c/scene-camera-perspective action))
+           (contains? #{"collection" "collisionobject" "glb" "gltf" "gltf-mesh" "go" "mesh" "model" "particlefx"}
+                      (some-> (g/node-feeding-into view :scene) resource-node/as-resource resource/type-ext)))
+      (assoc :mouse-binding-command :scene.camera.free-look))))
 
 (defn refresh-scene-view! [node-id dt]
   (let [basis (g/now)
@@ -1584,6 +1588,8 @@
       (when (or (not (ui/inside-hidden-tab? image-view)) (and visible? (visible?)))
         (refresh-fn dt)))
     (when-not (ui/inside-hidden-tab? image-view)
+      (when-let [{:keys [refresh!]} (g/user-data node-id ::rect-tool)]
+        (refresh!))
       (let [drawable (g/raw-property-value* basis node :drawable)
             async-copy-state-atom (g/raw-property-value* basis node :async-copy-state)]
         (when (and (some? drawable)
@@ -1602,6 +1608,12 @@
 
 (defn- supports-camera-inset-drawable? [node-id]
   (g/node-instance? (g/now) SceneView node-id))
+
+(defn- dispose-rect-tool! [node-id]
+  (when-let [rect-tool (g/user-data node-id ::rect-tool)]
+    (g/user-data! node-id ::rect-tool nil)
+    (when-let [dispose! (:dispose! rect-tool)]
+      (dispose!))))
 
 (defn- dispose-view-augmentation! [node-id]
   (when-let [augmentation (g/user-data node-id ::view-augmentation)]
@@ -1639,6 +1651,7 @@
 
 (defn dispose-scene-view! [node-id]
   (when (g/node-by-id node-id)
+    (dispose-rect-tool! node-id)
     (dispose-view-augmentation! node-id)
     (destroy-drawables! node-id)
     (ui/advance-graph-user-data-component! node-id :overlay-anchor-pane nil)))
@@ -2521,16 +2534,21 @@
         (g/connect view-id :_node-id app-view-id :scene-view-ids)))))
 
 (defn make-view [^Parent parent resource-node opts]
-  (let [view-id (make-scene-view parent opts)]
+  (let [view-id (make-scene-view parent opts)
+        scene-content (first (.getChildrenUnmodifiable parent))]
     (g/transact
       {:undoable false}
       (setup-view view-id resource-node opts))
+    (when-let [rect-tool (gui-layout/attach! scene-content view-id resource-node opts)]
+      (g/user-data! view-id ::rect-tool rect-tool))
     (when-let [augment-view-fn (:augment-view-fn opts)]
       (g/user-data! view-id ::view-augmentation
-                    (augment-view-fn parent view-id resource-node opts))
-      ;; A tab can close before the GL pane has ever been laid out.
-      (when-let [tab (:tab opts)]
-        (ui/on-closed! tab (fn [_event] (dispose-view-augmentation! view-id)))))
+                    (augment-view-fn parent view-id resource-node opts)))
+    ;; A tab can close before the GL pane has ever been laid out.
+    (when-let [tab (:tab opts)]
+      (ui/on-closed! tab (fn [_event]
+                           (dispose-rect-tool! view-id)
+                           (dispose-view-augmentation! view-id))))
     view-id))
 
 (defn make-preview [resource-node opts width height]

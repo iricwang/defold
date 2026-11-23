@@ -405,9 +405,11 @@
                                     (.contains (.getStyleClass ^Node %) "tab-header-area"))
                                (.getTarget event)))
                          (nil? (ui/closest-node-where #(or (instance? javafx.scene.control.ButtonBase %)
+                                                           (instance? javafx.scene.control.ChoiceBox %)
                                                            (instance? javafx.scene.control.ComboBoxBase %)
                                                            (instance? javafx.scene.control.TextInputControl %)
                                                            (instance? javafx.scene.control.Slider %)
+                                                           (.contains (.getStyleClass ^Node %) "ext-combo-box")
                                                            (identical? menu %)) (.getTarget event))))
                 (dock-windows/start-slot-drag! node (.getScreenX ^MouseEvent event) (.getScreenY ^MouseEvent event))))))
 

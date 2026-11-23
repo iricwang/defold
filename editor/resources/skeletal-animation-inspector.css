@@ -12,125 +12,983 @@
  * CONDITIONS OF ANY KIND, either express or implied. See the License for the
  * specific language governing permissions and limitations under the License.
  */
-/* Match the existing skeleton workspace palette, including its gray inputs. */
+/* Match the existing skeleton workspace palette with Spine 4.2 inspector refinements. */
 #skeletal-workspace #skeletal-inspector-card {
     -fx-background-color: #45464a;
-    -fx-spacing: 0; -fx-padding: 0;
+    -fx-spacing: 0;
+    -fx-padding: 0;
 }
+
 #skeletal-workspace #skeletal-inspector-card .label {
-    -fx-text-fill: #dedede; -fx-font-size: 13;
+    -fx-text-fill: #d8dce2;
+    -fx-font-size: 12.5;
 }
+
+#skeletal-workspace #skeletal-inspector-card .inspector-field-label {
+    -fx-text-fill: #c1c6ce;
+    -fx-font-size: 12;
+}
+
+#skeletal-workspace #skeletal-inspector-card .inspector-muted-label {
+    -fx-text-fill: #9aa0a8;
+    -fx-font-size: 11.5;
+}
+
+/* Header bar */
 #skeletal-workspace #skeletal-inspector-card .inspector-heading {
-    -fx-background-color: #393a3d;
-    -fx-padding: 7 8;
-    -fx-border-color: transparent transparent #353639 transparent;
+    -fx-background-color: #36373b;
+    -fx-padding: 5 8;
+    -fx-spacing: 6;
+    -fx-border-color: transparent transparent #2a2b2e transparent;
     -fx-border-width: 0 0 1 0;
 }
+
 #skeletal-workspace #skeletal-inspector-card .inspector-heading .label {
-    -fx-font-size: 14; -fx-font-weight: bold;
+    -fx-font-size: 13;
+    -fx-font-weight: bold;
+    -fx-text-fill: #eceff4;
 }
-#skeletal-workspace #skeletal-inspector-card .button {
-    -fx-background-color: #626367; -fx-text-fill: #dedede;
-    -fx-background-radius: 3; -fx-border-radius: 3;
-    -fx-border-color: transparent; -fx-border-width: 0;
-    -fx-padding: 3 8; -fx-min-height: 28; -fx-pref-height: 28;
-}
-#skeletal-workspace #skeletal-inspector-card .button:hover { -fx-background-color: #727377; }
+
 #skeletal-workspace #skeletal-inspector-card .inspector-heading .toggle-button,
 #skeletal-workspace #skeletal-inspector-card .inspector-heading .menu-button {
-    -fx-background-color: transparent; -fx-min-width: 30; -fx-padding: 4;
+    -fx-background-color: transparent;
+    -fx-background-radius: 3;
+    -fx-border-color: transparent;
+    -fx-border-radius: 3;
+    -fx-border-width: 1;
+    -fx-min-width: 24;
+    -fx-pref-width: 24;
+    -fx-max-width: 24;
+    -fx-min-height: 24;
+    -fx-pref-height: 24;
+    -fx-max-height: 24;
+    -fx-padding: 0;
 }
+
+#skeletal-workspace #skeletal-inspector-card .inspector-heading .toggle-button:hover,
+#skeletal-workspace #skeletal-inspector-card .inspector-heading .menu-button:hover {
+    -fx-background-color: #4c4e54;
+    -fx-border-color: #5b5e66;
+}
+
+#skeletal-workspace #skeletal-inspector-card .inspector-heading .toggle-button:selected {
+    -fx-background-color: #564532;
+    -fx-border-color: #c98c44;
+}
+
+#skeletal-workspace #skeletal-inspector-card .inspector-heading .menu-button > .arrow-button {
+    -fx-padding: 0;
+}
+
+#skeletal-workspace #skeletal-inspector-card .inspector-heading .menu-button > .arrow-button > .arrow {
+    -fx-shape: "";
+    -fx-padding: 0;
+}
+
+/* Tab strip */
 #skeletal-workspace #skeletal-inspector-card .inspector-tabs {
-    -fx-spacing: 0; -fx-padding: 0 4;
-    -fx-border-color: transparent transparent #353639 transparent;
+    -fx-background-color: #3b3c40;
+    -fx-spacing: 0;
+    -fx-padding: 0 4;
+    -fx-border-color: transparent transparent #2c2d30 transparent;
     -fx-border-width: 0 0 1 0;
 }
+
 #skeletal-workspace #skeletal-inspector-card .inspector-tabs .toggle-button {
-    -fx-background-color: transparent; -fx-background-radius: 0;
-    -fx-padding: 5 8; -fx-font-size: 13; -fx-text-fill: #dedede;
-    -fx-border-width: 0 0 2 0; -fx-border-color: transparent;
-    -fx-min-height: 34; -fx-pref-height: 34; -fx-max-height: 34;
+    -fx-background-color: transparent;
+    -fx-background-radius: 0;
+    -fx-padding: 4 6;
+    -fx-font-size: 12.5;
+    -fx-text-fill: #b8bec8;
+    -fx-border-width: 0 0 2 0;
+    -fx-border-color: transparent;
+    -fx-min-height: 31;
+    -fx-pref-height: 31;
+    -fx-max-height: 31;
+    -fx-graphic-text-gap: 5;
 }
+
+#skeletal-workspace #skeletal-inspector-card .inspector-tabs .toggle-button:hover {
+    -fx-background-color: #44464b;
+    -fx-text-fill: #eceff4;
+}
+
 #skeletal-workspace #skeletal-inspector-card .inspector-tabs .toggle-button:selected {
-    -fx-border-color: transparent transparent #6eaccb transparent;
+    -fx-background-color: #45464a;
+    -fx-border-color: transparent transparent #6eb8f0 transparent;
+    -fx-text-fill: #ffffff;
+    -fx-font-weight: bold;
+}
+
+/* Body container */
+#skeletal-workspace #skeletal-inspector-card .inspector-body {
+    -fx-padding: 6 6 8 6;
+    -fx-spacing: 6;
+}
+
+/* Base buttons */
+#skeletal-workspace #skeletal-inspector-card .button,
+#skeletal-workspace #skeletal-inspector-card .toggle-button {
+    -fx-background-color: #5b5d62;
+    -fx-text-fill: #e2e5ea;
+    -fx-background-radius: 3;
+    -fx-border-radius: 3;
+    -fx-border-color: #6a6d74 #4d4f54 #414348 #4d4f54;
+    -fx-border-width: 1;
+    -fx-background-insets: 0;
+    -fx-padding: 3 8;
+    -fx-min-height: 26;
+    -fx-pref-height: 26;
+    -fx-font-size: 12;
+}
+
+#skeletal-workspace #skeletal-inspector-card .button:hover,
+#skeletal-workspace #skeletal-inspector-card .toggle-button:hover {
+    -fx-background-color: #6c6f76;
+    -fx-border-color: #7e818a #5c5e65 #4c4e54 #5c5e65;
     -fx-text-fill: #ffffff;
 }
+
+#skeletal-workspace #skeletal-inspector-card .button:pressed,
+#skeletal-workspace #skeletal-inspector-card .toggle-button:pressed {
+    -fx-background-color: #484a4f;
+    -fx-border-color: #3a3c40;
+}
+
+#skeletal-workspace #skeletal-inspector-card .toggle-button:selected {
+    -fx-background-color: #4a7fae;
+    -fx-border-color: #6aa2d4 #3d6b94 #355e82 #3d6b94;
+    -fx-text-fill: #ffffff;
+}
+
+#skeletal-workspace #skeletal-inspector-card .toggle-button:selected:hover {
+    -fx-background-color: #568ec2;
+}
+
+#skeletal-workspace #skeletal-inspector-card .button:disabled,
+#skeletal-workspace #skeletal-inspector-card .toggle-button:disabled {
+    -fx-background-color: #47494e;
+    -fx-border-color: #3d3e42;
+    -fx-opacity: 0.45;
+}
+
+/* Spine-style recessed icon toolbar capsules */
+#skeletal-workspace #skeletal-inspector-card .inspector-icon-group {
+    -fx-background-color: #323337;
+    -fx-background-radius: 4;
+    -fx-border-color: #28292c;
+    -fx-border-radius: 4;
+    -fx-border-width: 1;
+    -fx-padding: 2;
+    -fx-spacing: 2;
+    -fx-alignment: center-left;
+}
+
+#skeletal-workspace #skeletal-inspector-card .inspector-icon-button {
+    -fx-background-color: #57595e;
+    -fx-background-radius: 2.5;
+    -fx-border-radius: 2.5;
+    -fx-border-color: #686b72 #4a4c51 #3e4045 #4a4c51;
+    -fx-border-width: 1;
+    -fx-min-width: 26;
+    -fx-pref-width: 26;
+    -fx-max-width: 26;
+    -fx-min-height: 24;
+    -fx-pref-height: 24;
+    -fx-max-height: 24;
+    -fx-padding: 0;
+}
+
+#skeletal-workspace #skeletal-inspector-card .inspector-icon-button:hover {
+    -fx-background-color: #6a6d74;
+    -fx-border-color: #7d8089 #5a5d64 #4b4d53 #5a5d64;
+}
+
+#skeletal-workspace #skeletal-inspector-card .inspector-icon-button:pressed {
+    -fx-background-color: #45474c;
+    -fx-border-color: #37383c;
+}
+
+#skeletal-workspace #skeletal-inspector-card .inspector-icon-button:selected {
+    -fx-background-color: #4a7fae;
+    -fx-border-color: #6ea6d9 #3d6b94 #335c80 #3d6b94;
+}
+
+#skeletal-workspace #skeletal-inspector-card .inspector-icon-button:disabled {
+    -fx-background-color: #3f4045;
+    -fx-border-color: #36373b;
+    -fx-opacity: 0.42;
+}
+
+#skeletal-workspace #skeletal-inspector-card .inspector-action-strip .inspector-icon-button,
+#skeletal-workspace #skeletal-inspector-card .inspector-action-strip .inspector-tool-action {
+    -fx-min-width: 26;
+    -fx-pref-width: 34;
+    -fx-max-width: infinity;
+    -fx-min-height: 28;
+    -fx-pref-height: 28;
+    -fx-max-height: 28;
+    -fx-padding: 0 4;
+}
+
+#skeletal-workspace #skeletal-inspector-card .inspector-icon-action {
+    -fx-min-height: 26;
+    -fx-pref-height: 26;
+    -fx-padding: 3 8;
+    -fx-graphic-text-gap: 5;
+}
+
+#skeletal-workspace #skeletal-inspector-card .inspector-action-primary {
+    -fx-background-color: #487ba8;
+    -fx-border-color: #679dce #3b678f #32597c #3b678f;
+    -fx-text-fill: #ffffff;
+}
+
+#skeletal-workspace #skeletal-inspector-card .inspector-action-primary:hover {
+    -fx-background-color: #568ec0;
+    -fx-border-color: #79b1e3 #4778a6 #3b678f #4778a6;
+}
+
+#skeletal-workspace #skeletal-inspector-card .inspector-icon-danger:hover {
+    -fx-background-color: #7a4547;
+    -fx-border-color: #96575a #633638 #542d2f #633638;
+}
+
+/* Segmented toggle group */
+#skeletal-workspace #skeletal-inspector-card .inspector-segmented {
+    -fx-background-color: #323337;
+    -fx-background-radius: 4;
+    -fx-border-color: #28292c;
+    -fx-border-radius: 4;
+    -fx-border-width: 1;
+    -fx-padding: 2;
+    -fx-spacing: 2;
+}
+
+#skeletal-workspace #skeletal-inspector-card .inspector-segmented .toggle-button {
+    -fx-min-height: 24;
+    -fx-pref-height: 24;
+    -fx-max-height: 24;
+    -fx-padding: 0 6;
+    -fx-background-radius: 2.5;
+    -fx-border-radius: 2.5;
+    -fx-font-size: 11.5;
+}
+
+/* Entity header strip */
+#skeletal-workspace #skeletal-inspector-card .inspector-entity-header {
+    -fx-background-color: #3c3d41;
+    -fx-background-radius: 4;
+    -fx-border-color: #303135;
+    -fx-border-radius: 4;
+    -fx-border-width: 1;
+    -fx-padding: 4 6;
+    -fx-spacing: 6;
+}
+
+/* Subtle grouped sub-cards */
+#skeletal-workspace #skeletal-inspector-card .inspector-card-block {
+    -fx-background-color: #3c3d41;
+    -fx-background-radius: 4;
+    -fx-border-color: #313236;
+    -fx-border-radius: 4;
+    -fx-border-width: 1;
+    -fx-padding: 6 7;
+    -fx-spacing: 5;
+}
+
+/* Collapsible sections */
+#skeletal-workspace #skeletal-inspector-card .inspector-section {
+    -fx-background-color: transparent;
+}
+
+#skeletal-workspace #skeletal-inspector-card .inspector-section-heading {
+    -fx-background-color: #393a3e;
+    -fx-background-radius: 3;
+    -fx-border-radius: 3;
+    -fx-border-color: #2f3034;
+    -fx-border-width: 1;
+    -fx-alignment: center-left;
+    -fx-padding: 0 7;
+    -fx-min-height: 26;
+    -fx-pref-height: 26;
+    -fx-max-height: 26;
+    -fx-font-size: 12;
+    -fx-font-weight: bold;
+    -fx-text-fill: #dfe3ea;
+}
+
+#skeletal-workspace #skeletal-inspector-card .inspector-section-heading:hover {
+    -fx-background-color: #484a50;
+    -fx-border-color: #54575f;
+    -fx-text-fill: #ffffff;
+}
+
+/* Field rows and axis inputs */
 #skeletal-workspace #skeletal-inspector-card .inspector-field-row {
-    -fx-padding: 7 5; -fx-spacing: 7; -fx-min-width: 0;
+    -fx-padding: 3 2;
+    -fx-spacing: 6;
+    -fx-min-width: 0;
 }
+
+#skeletal-workspace #skeletal-inspector-card .inspector-axis-tag {
+    -fx-font-size: 11;
+    -fx-font-weight: bold;
+    -fx-text-fill: #b4bac4;
+    -fx-padding: 0 1 0 2;
+}
+
+#skeletal-workspace #skeletal-inspector-card .inspector-axis-x { -fx-text-fill: #e38680; }
+#skeletal-workspace #skeletal-inspector-card .inspector-axis-y { -fx-text-fill: #94cf80; }
+#skeletal-workspace #skeletal-inspector-card .inspector-axis-w { -fx-text-fill: #7ac4d6; }
+#skeletal-workspace #skeletal-inspector-card .inspector-axis-h { -fx-text-fill: #e3c26f; }
+
 #skeletal-workspace #skeletal-inspector-card .text-field {
-    -fx-background-color: #414246; -fx-text-fill: #dedede;
+    -fx-background-color: #35363a;
+    -fx-text-fill: #e4e7ec;
+    -fx-prompt-text-fill: #848a94;
+    -fx-background-radius: 3;
+    -fx-border-color: #2a2b2e;
+    -fx-border-radius: 3;
+    -fx-border-width: 1;
     -fx-padding: 3 7;
-    -fx-min-height: 2.4em; -fx-pref-height: 2.4em; -fx-max-height: 2.4em;
+    -fx-min-height: 2.2em;
+    -fx-pref-height: 2.2em;
+    -fx-max-height: 2.4em;
+    -fx-font-size: 12;
 }
+
+#skeletal-workspace #skeletal-inspector-card .text-field:focused {
+    -fx-background-color: #303236;
+    -fx-border-color: #5c98cc;
+}
+
+#skeletal-workspace #skeletal-inspector-card .inspector-number-field {
+    -fx-alignment: center-right;
+}
+
+#skeletal-workspace #skeletal-inspector-card .inspector-axis-number {
+    -fx-min-width: 0;
+    -fx-pref-width: 54;
+    -fx-max-width: infinity;
+    -fx-padding: 2 5;
+    -fx-alignment: center-right;
+}
+
+#skeletal-workspace #skeletal-inspector-card .inspector-compact-number {
+    -fx-min-width: 48;
+    -fx-pref-width: 54;
+    -fx-max-width: 58;
+    -fx-padding: 2 5;
+    -fx-alignment: center-right;
+}
+
 /* ComboBox owns no vertical padding. Its display cell owns text padding,
    so native borders and padding cannot consume the text's 28px outer box. */
 #skeletal-workspace #skeletal-inspector-card .combo-box,
 #skeletal-workspace #skeletal-inspector-card .color-picker {
-    -fx-background-color: #414246;
-    -fx-padding: 0; -fx-background-insets: 0; -fx-border-width: 0;
-    -fx-min-height: 2.4em; -fx-pref-height: 2.4em; -fx-max-height: 2.4em;
+    -fx-background-color: #38393d;
+    -fx-background-radius: 3;
+    -fx-border-radius: 3;
+    -fx-padding: 0;
+    -fx-background-insets: 0;
+    -fx-border-width: 0;
+    -fx-min-height: 2.4em;
+    -fx-pref-height: 2.4em;
+    -fx-max-height: 2.4em;
 }
+
+#skeletal-workspace #skeletal-inspector-card .combo-box:hover,
+#skeletal-workspace #skeletal-inspector-card .color-picker:hover {
+    -fx-background-color: #414348;
+}
+
 #skeletal-workspace #skeletal-inspector-card .combo-box > .list-cell {
-    -fx-background-color: #414246; -fx-text-fill: #dedede;
-    -fx-padding: 3 8; -fx-alignment: center-left;
-    -fx-min-height: 0; -fx-pref-height: -1; -fx-max-height: infinity;
+    -fx-background-color: transparent;
+    -fx-text-fill: #e2e5ea;
+    -fx-padding: 3 8;
+    -fx-alignment: center-left;
+    -fx-min-height: 0;
+    -fx-pref-height: -1;
+    -fx-max-height: infinity;
 }
+
 #skeletal-workspace #skeletal-inspector-card .combo-box > .arrow-button {
-    -fx-padding: 0 9;
+    -fx-padding: 0 8;
 }
+
+#skeletal-workspace #skeletal-inspector-card .combo-box > .arrow-button > .arrow {
+    -fx-background-color: #adb3bc;
+}
+
 #skeletal-workspace #skeletal-inspector-card .combo-box-popup .list-cell {
-    -fx-padding: 4 8; -fx-alignment: center-left;
-    -fx-min-height: 2.4em; -fx-pref-height: -1; -fx-max-height: infinity;
+    -fx-padding: 4 8;
+    -fx-alignment: center-left;
+    -fx-min-height: 2.4em;
+    -fx-pref-height: -1;
+    -fx-max-height: infinity;
 }
-#skeletal-workspace #skeletal-inspector-card .color-picker > .color-picker-label { -fx-padding: 3 6; }
+
+#skeletal-workspace #skeletal-inspector-card .color-picker > .color-picker-label {
+    -fx-padding: 3 6;
+}
+
+/* Spine-style sliders */
+#skeletal-workspace #skeletal-inspector-card .slider {
+    -fx-padding: 2 4;
+}
+
+#skeletal-workspace #skeletal-inspector-card .slider .track {
+    -fx-background-color: #2d2e32;
+    -fx-background-radius: 3;
+    -fx-border-color: #232427;
+    -fx-border-radius: 3;
+    -fx-border-width: 1;
+    -fx-pref-height: 7;
+}
+
+#skeletal-workspace #skeletal-inspector-card .slider .thumb {
+    -fx-background-color: #c2c7d0;
+    -fx-background-radius: 3;
+    -fx-border-color: #2e3034;
+    -fx-border-radius: 3;
+    -fx-border-width: 1;
+    -fx-pref-width: 10;
+    -fx-pref-height: 15;
+    -fx-padding: 0;
+    -fx-effect: none;
+}
+
+#skeletal-workspace #skeletal-inspector-card .slider:hover .thumb {
+    -fx-background-color: #e4e8ef;
+}
+
+#skeletal-workspace #skeletal-inspector-card .slider:focused .thumb,
+#skeletal-workspace #skeletal-inspector-card .slider:pressed .thumb {
+    -fx-background-color: #6eb8f0;
+}
+
+/* Spine-style checkboxes */
+#skeletal-workspace #skeletal-inspector-card .check-box {
+    -fx-text-fill: #d4d8df;
+    -fx-font-size: 12;
+}
+
+#skeletal-workspace #skeletal-inspector-card .check-box .box {
+    -fx-background-color: #323337;
+    -fx-background-radius: 3;
+    -fx-border-color: #555860;
+    -fx-border-radius: 3;
+    -fx-border-width: 1;
+    -fx-padding: 2;
+}
+
+#skeletal-workspace #skeletal-inspector-card .check-box:selected .box {
+    -fx-background-color: #4a7fae;
+    -fx-border-color: #6aa4d6;
+}
+
+#skeletal-workspace #skeletal-inspector-card .check-box:selected .mark {
+    -fx-background-color: #ffffff;
+}
+
+/* Keyframe diamond buttons */
 #skeletal-workspace #skeletal-inspector-card .inspector-key {
-    -fx-background-color: transparent; -fx-border-color: transparent;
-    -fx-min-width: 28; -fx-pref-width: 28; -fx-max-width: 28; -fx-padding: 5;
+    -fx-background-color: transparent;
+    -fx-border-color: transparent;
+    -fx-background-radius: 3;
+    -fx-border-radius: 3;
+    -fx-min-width: 24;
+    -fx-pref-width: 24;
+    -fx-max-width: 24;
+    -fx-min-height: 24;
+    -fx-pref-height: 24;
+    -fx-max-height: 24;
+    -fx-padding: 0;
 }
+
+#skeletal-workspace #skeletal-inspector-card .inspector-key:hover {
+    -fx-background-color: #50535a;
+    -fx-border-color: #646870;
+}
+
+#skeletal-workspace #skeletal-inspector-card .inspector-key-recorded {
+    -fx-background-color: #364b5e;
+    -fx-border-color: #507da3;
+}
+
+#skeletal-workspace #skeletal-inspector-card .inspector-keyed-row {
+    -fx-background-color: #3e4c59;
+    -fx-background-radius: 3;
+    -fx-padding: 3 4;
+}
+
 #skeletal-workspace #skeletal-inspector-card .inspector-key-legend {
-    -fx-font-size: 11; -fx-text-fill: #dedede; -fx-padding: 12 5;
+    -fx-font-size: 11;
+    -fx-text-fill: #9ea4ad;
+    -fx-padding: 8 4 4 4;
+    -fx-border-color: #37383c transparent transparent transparent;
+    -fx-border-width: 1 0 0 0;
 }
+
+/* Auto-key toggle */
 #skeletal-workspace #skeletal-inspector-card #skeletal-inspector-auto-key {
-    -fx-min-width: 34; -fx-pref-width: 34; -fx-max-width: 34;
-    -fx-min-height: 20; -fx-max-height: 20; -fx-background-radius: 12;
-    -fx-background-color: #626367; -fx-background-insets: 0; -fx-padding: 0;
+    -fx-min-width: 26;
+    -fx-pref-width: 26;
+    -fx-max-width: 26;
+    -fx-min-height: 24;
+    -fx-pref-height: 24;
+    -fx-max-height: 24;
+    -fx-background-radius: 3;
+    -fx-border-radius: 3;
+    -fx-background-color: #55575c;
+    -fx-border-color: #666970 #47494e #3d3f44 #47494e;
+    -fx-background-insets: 0;
+    -fx-padding: 0;
 }
-#skeletal-workspace #skeletal-inspector-card #skeletal-inspector-auto-key:selected { -fx-background-color: #518bb9; }
-#skeletal-workspace #skeletal-inspector-card #skeletal-inspector-auto-key .text { -fx-fill: #ffffff; }
+
+#skeletal-workspace #skeletal-inspector-card #skeletal-inspector-auto-key:selected {
+    -fx-background-color: #663d3d;
+    -fx-border-color: #c9615b;
+}
+
+/* ListViews: Weight bone list & Skin lists */
 #skeletal-workspace #skeletal-inspector-card .list-view {
-    -fx-background-color: #414246;
-    -fx-border-color: #353639; -fx-border-width: 1; -fx-border-radius: 3; -fx-padding: 1;
+    -fx-background-color: #343539;
+    -fx-border-color: #28292c;
+    -fx-border-width: 1;
+    -fx-border-radius: 4;
+    -fx-background-radius: 4;
+    -fx-padding: 2;
 }
-#skeletal-workspace #skeletal-inspector-card .list-cell { -fx-background-color: transparent; -fx-text-fill: #dedede; }
-#skeletal-workspace #skeletal-inspector-card .list-cell:selected { -fx-background-color: #518bb9; }
+
+#skeletal-workspace #skeletal-inspector-card .list-cell {
+    -fx-background-color: transparent;
+    -fx-text-fill: #dce0e6;
+    -fx-background-radius: 3;
+    -fx-padding: 2 4;
+}
+
+#skeletal-workspace #skeletal-inspector-card .list-cell:filled:hover {
+    -fx-background-color: #41444a;
+}
+
+#skeletal-workspace #skeletal-inspector-card .list-cell:filled:selected {
+    -fx-background-color: #446e96;
+    -fx-text-fill: #ffffff;
+}
+
+/* Weight bone list cells */
+#skeletal-workspace #skeletal-inspector-card .weight-list-header {
+    -fx-background-color: #38393d;
+    -fx-background-radius: 4 4 0 0;
+    -fx-border-color: #2b2c2f #2b2c2f transparent #2b2c2f;
+    -fx-border-width: 1 1 0 1;
+    -fx-border-radius: 4 4 0 0;
+    -fx-padding: 4 6;
+    -fx-spacing: 6;
+}
+
+#skeletal-workspace #skeletal-inspector-card .weight-list-count {
+    -fx-background-color: #2c2d31;
+    -fx-background-radius: 9;
+    -fx-padding: 1 6;
+    -fx-font-size: 11;
+    -fx-text-fill: #a9b0ba;
+}
+
+#skeletal-workspace #skeletal-inspector-card .weight-lock-button {
+    -fx-background-color: transparent;
+    -fx-border-color: transparent;
+    -fx-min-width: 22;
+    -fx-pref-width: 22;
+    -fx-max-width: 22;
+    -fx-min-height: 22;
+    -fx-pref-height: 22;
+    -fx-max-height: 22;
+    -fx-padding: 0;
+}
+
+#skeletal-workspace #skeletal-inspector-card .weight-lock-button:hover {
+    -fx-background-color: #54575e;
+}
+
+#skeletal-workspace #skeletal-inspector-card .weight-lock-button-locked {
+    -fx-background-color: #574530;
+    -fx-border-color: #b07c3c;
+    -fx-border-width: 1;
+    -fx-border-radius: 3;
+    -fx-background-radius: 3;
+}
+
+#skeletal-workspace #skeletal-inspector-card .weight-percent-label {
+    -fx-font-size: 11.5;
+    -fx-text-fill: #b4bac4;
+    -fx-padding: 0 2 0 4;
+}
+
+#skeletal-workspace #skeletal-inspector-card .weight-percent-active {
+    -fx-text-fill: #eef3f8;
+    -fx-font-weight: bold;
+}
+
+#skeletal-workspace #skeletal-inspector-card .weight-footer-bar {
+    -fx-background-color: #38393d;
+    -fx-background-radius: 0 0 4 4;
+    -fx-border-color: transparent #2b2c2f #2b2c2f #2b2c2f;
+    -fx-border-width: 0 1 1 1;
+    -fx-border-radius: 0 0 4 4;
+    -fx-padding: 5 6;
+    -fx-spacing: 5;
+}
+
+#skeletal-workspace #skeletal-inspector-card .weight-binding-banner {
+    -fx-background-color: #34485c;
+    -fx-background-radius: 4;
+    -fx-border-color: #507da6;
+    -fx-border-radius: 4;
+    -fx-border-width: 1;
+    -fx-padding: 6 8;
+}
+
+/* Skin list cells & summary */
+#skeletal-workspace #skeletal-inspector-card .skin-badge {
+    -fx-background-color: #2d2f33;
+    -fx-background-radius: 8;
+    -fx-border-color: #464950;
+    -fx-border-radius: 8;
+    -fx-border-width: 1;
+    -fx-padding: 1 6;
+    -fx-font-size: 10.5;
+    -fx-text-fill: #aeb5bf;
+}
+
+#skeletal-workspace #skeletal-inspector-card .skin-badge-active {
+    -fx-background-color: #35526b;
+    -fx-border-color: #5b8fb8;
+    -fx-text-fill: #e8f4ff;
+}
+
+#skeletal-workspace #skeletal-inspector-card .skin-summary-bar {
+    -fx-spacing: 6;
+    -fx-padding: 2 0 0 0;
+}
+
+/* Rig control chips */
+#skeletal-workspace #skeletal-inspector-card #skeletal-rig-control-grid .toggle-button {
+    -fx-min-width: 28;
+    -fx-pref-width: 28;
+    -fx-max-width: 28;
+    -fx-min-height: 26;
+    -fx-pref-height: 26;
+    -fx-max-height: 26;
+    -fx-padding: 0;
+    -fx-font-weight: bold;
+}
+
+#skeletal-workspace #skeletal-inspector-card #skeletal-slot-name:disabled {
+    -fx-opacity: 1;
+    -fx-background-color: transparent;
+    -fx-border-color: transparent;
+    -fx-padding: 3 4;
+}
+
 #skeletal-workspace #skeletal-inspector-card #skeletal-properties-slot-color-animation,
 #skeletal-workspace #skeletal-inspector-card #skeletal-properties-draw-order {
-    -fx-background-color: transparent; -fx-border-width: 1 0 0 0;
-    -fx-border-radius: 0; -fx-border-color: #353639; -fx-padding: 7 5;
-}
-#skeletal-workspace #skeletal-inspector-card .inspector-heading .menu-button > .arrow-button { -fx-padding: 0; }
-#skeletal-workspace #skeletal-inspector-card .inspector-heading .menu-button > .arrow-button > .arrow { -fx-shape: ""; -fx-padding: 0; }
-#skeletal-workspace #skeletal-inspector-card .inspector-heading .menu-button {
-    -fx-font-size: 20; -fx-padding: 0 7;
-    -fx-min-height: 30; -fx-pref-height: 30; -fx-max-height: 30;
-}
-#skeletal-workspace #skeletal-inspector-card #skeletal-slot-name:disabled {
-    -fx-opacity: 1; -fx-background-color: transparent; -fx-border-color: transparent;
-}
-#skeletal-workspace #skeletal-inspector-card .inspector-keyed-row { -fx-background-color: #464f58; -fx-padding: 3 0; }
-
-#skeletal-workspace #skeletal-inspector-card .inspector-section-heading {
-    -fx-background-color: #626367;
-    -fx-min-height: 30; -fx-pref-height: 30;
-    -fx-font-weight: normal;
-}
-#skeletal-workspace #skeletal-inspector-card .inspector-tool-action {
-    -fx-min-height: 40; -fx-pref-height: -1; -fx-max-height: infinity;
-    -fx-padding: 6 8; -fx-alignment: center;
+    -fx-background-color: #393a3e;
+    -fx-border-width: 1;
+    -fx-border-radius: 3;
+    -fx-border-color: #2f3034;
+    -fx-padding: 0 7;
 }
 
-#skeletal-workspace #skeletal-inspector-card .inspector-axis-number {
-    -fx-min-width: 0; -fx-pref-width: 60; -fx-max-width: infinity;
-    -fx-padding: 3 5;
+/* ==========================================================================
+   Spine 4.2 Tree / Skeleton Hierarchy Panel (#skeletal-hierarchy-pane)
+   ========================================================================== */
+#skeletal-workspace #skeletal-hierarchy-pane {
+    -fx-background-color: #3b3c40;
+    -fx-spacing: 0;
+    -fx-padding: 0;
+}
+
+#skeletal-workspace #skeletal-hierarchy-pane .tree-heading {
+    -fx-background-color: #36373b;
+    -fx-padding: 5 8;
+    -fx-spacing: 4;
+    -fx-border-color: transparent transparent #2a2b2e transparent;
+    -fx-border-width: 0 0 1 0;
+}
+
+#skeletal-workspace #skeletal-hierarchy-pane .tree-heading .label {
+    -fx-font-size: 13;
+    -fx-font-weight: bold;
+    -fx-text-fill: #eceff4;
+}
+
+#skeletal-workspace #skeletal-hierarchy-pane .tree-heading .button,
+#skeletal-workspace #skeletal-hierarchy-pane .tree-heading .toggle-button {
+    -fx-background-color: transparent;
+    -fx-background-insets: 0;
+    -fx-background-radius: 3;
+    -fx-border-color: transparent;
+    -fx-border-radius: 3;
+    -fx-border-width: 1;
+    -fx-effect: null;
+    -fx-min-width: 24;
+    -fx-pref-width: 24;
+    -fx-max-width: 24;
+    -fx-min-height: 24;
+    -fx-pref-height: 24;
+    -fx-max-height: 24;
+    -fx-padding: 0;
+}
+
+#skeletal-workspace #skeletal-hierarchy-pane .tree-heading .button:hover,
+#skeletal-workspace #skeletal-hierarchy-pane .tree-heading .toggle-button:hover {
+    -fx-background-color: #4c4e54;
+    -fx-border-color: #5b5e66;
+}
+
+#skeletal-workspace #skeletal-hierarchy-pane .tree-heading .toggle-button:selected,
+#skeletal-workspace #skeletal-hierarchy-pane .tree-heading .tree-filter-active {
+    -fx-background-color: #564532;
+    -fx-border-color: #c98c44;
+}
+
+/* Search bar */
+#skeletal-workspace #skeletal-hierarchy-pane .tree-search-row {
+    -fx-background-color: #3b3c40;
+    -fx-padding: 5 6;
+    -fx-border-color: transparent transparent #2c2d30 transparent;
+    -fx-border-width: 0 0 1 0;
+}
+
+#skeletal-workspace #skeletal-hierarchy-pane .tree-search-box {
+    -fx-background-color: #313236;
+    -fx-background-radius: 3;
+    -fx-border-color: #26272a;
+    -fx-border-radius: 3;
+    -fx-border-width: 1;
+    -fx-padding: 0 4 0 6;
+    -fx-spacing: 4;
+    -fx-min-height: 25;
+    -fx-pref-height: 25;
+    -fx-max-height: 25;
+}
+
+#skeletal-workspace #skeletal-hierarchy-pane .tree-search-box.tree-search-focused {
+    -fx-border-color: #5c98cc;
+}
+
+#skeletal-workspace #skeletal-hierarchy-pane #skeletal-tree-search {
+    -fx-background-color: transparent;
+    -fx-background-insets: 0;
+    -fx-border-color: transparent;
+    -fx-border-width: 0;
+    -fx-effect: null;
+    -fx-text-fill: #e4e7ec;
+    -fx-prompt-text-fill: #848a94;
+    -fx-padding: 2 2;
+    -fx-font-size: 12;
+    -fx-min-height: 22;
+    -fx-pref-height: 22;
+    -fx-max-height: 22;
+}
+
+#skeletal-workspace #skeletal-hierarchy-pane #skeletal-tree-search-clear {
+    -fx-background-color: transparent;
+    -fx-background-insets: 0;
+    -fx-border-color: transparent;
+    -fx-effect: null;
+    -fx-min-width: 18;
+    -fx-pref-width: 18;
+    -fx-max-width: 18;
+    -fx-min-height: 18;
+    -fx-pref-height: 18;
+    -fx-max-height: 18;
+    -fx-padding: 0;
+    -fx-background-radius: 2;
+}
+
+#skeletal-workspace #skeletal-hierarchy-pane #skeletal-tree-search-clear:hover {
+    -fx-background-color: #4f5259;
+}
+
+/* TreeView */
+#skeletal-workspace #skeletal-hierarchy-pane #skeletal-tree {
+    -fx-background-color: #36373b;
+    -fx-border-width: 0;
+    -fx-padding: 2 0;
+}
+
+#skeletal-workspace #skeletal-hierarchy-pane #skeletal-tree .tree-cell {
+    -fx-background-color: transparent;
+    -fx-cell-size: 24;
+    -fx-text-fill: #dce0e6;
+    -fx-font-size: 12;
+    -fx-padding: 0 6 0 4;
+    -fx-graphic-text-gap: 5;
+    -fx-min-height: 24;
+    -fx-pref-height: 24;
+    -fx-max-height: 24;
+}
+
+#skeletal-workspace #skeletal-hierarchy-pane #skeletal-tree .tree-cell:filled:hover {
+    -fx-background-color: #41444b;
+}
+
+#skeletal-workspace #skeletal-hierarchy-pane #skeletal-tree .tree-cell:filled:selected {
+    -fx-background-color: #446e96;
+    -fx-text-fill: #ffffff;
+}
+
+#skeletal-workspace #skeletal-hierarchy-pane #skeletal-tree .tree-cell.tree-cell-group {
+    -fx-text-fill: #c7cdd6;
+    -fx-font-weight: bold;
+}
+
+#skeletal-workspace #skeletal-hierarchy-pane #skeletal-tree .tree-cell.tree-cell-dimmed {
+    -fx-text-fill: #858b96;
+}
+
+#skeletal-workspace #skeletal-hierarchy-pane #skeletal-tree .tree-cell:filled:selected.tree-cell-dimmed {
+    -fx-text-fill: #cfd8e3;
+}
+
+#skeletal-workspace #skeletal-hierarchy-pane #skeletal-tree .tree-cell.tree-drop-target {
+    -fx-background-color: #3a5673;
+    -fx-border-color: #6eb8f0;
+    -fx-border-width: 1;
+}
+
+#skeletal-workspace #skeletal-hierarchy-pane #skeletal-tree .tree-cell > .tree-disclosure-node {
+    -fx-padding: 5 4 5 4;
+}
+
+#skeletal-workspace #skeletal-hierarchy-pane #skeletal-tree .tree-cell > .tree-disclosure-node > .arrow {
+    -fx-background-color: #9ba2ae;
+}
+
+#skeletal-workspace #skeletal-hierarchy-pane #skeletal-tree .tree-cell:filled:selected > .tree-disclosure-node > .arrow {
+    -fx-background-color: #ffffff;
+}
+
+/* Spine visibility / active dot button */
+#skeletal-workspace #skeletal-hierarchy-pane .tree-dot-button {
+    -fx-background-color: transparent;
+    -fx-background-insets: 0;
+    -fx-border-color: transparent;
+    -fx-border-width: 0;
+    -fx-effect: null;
+    -fx-background-radius: 8;
+    -fx-min-width: 16;
+    -fx-pref-width: 16;
+    -fx-max-width: 16;
+    -fx-min-height: 16;
+    -fx-pref-height: 16;
+    -fx-max-height: 16;
+    -fx-padding: 0;
+}
+
+#skeletal-workspace #skeletal-hierarchy-pane .tree-dot-button:hover {
+    -fx-background-color: rgba(255, 255, 255, 0.14);
+}
+
+/* Draw order arrow buttons */
+#skeletal-workspace #skeletal-hierarchy-pane .tree-order-button {
+    -fx-background-color: #4f5259;
+    -fx-background-insets: 0;
+    -fx-border-color: #3b3d42;
+    -fx-border-width: 1;
+    -fx-effect: null;
+    -fx-background-radius: 2;
+    -fx-border-radius: 2;
+    -fx-min-width: 18;
+    -fx-pref-width: 18;
+    -fx-max-width: 18;
+    -fx-min-height: 18;
+    -fx-pref-height: 18;
+    -fx-max-height: 18;
+    -fx-padding: 0;
+}
+
+#skeletal-workspace #skeletal-hierarchy-pane .tree-order-button:hover {
+    -fx-background-color: #636770;
+}
+
+#skeletal-workspace #skeletal-hierarchy-pane .tree-order-button:disabled {
+    -fx-opacity: 0.32;
+}
+
+/* Bottom quick-action footer bar */
+#skeletal-workspace #skeletal-hierarchy-pane .tree-footer-bar {
+    -fx-background-color: #36373b;
+    -fx-border-color: #2a2b2e transparent transparent transparent;
+    -fx-border-width: 1 0 0 0;
+    -fx-padding: 4 6;
+    -fx-spacing: 4;
+}
+
+#skeletal-workspace #skeletal-hierarchy-pane .inspector-icon-group {
+    -fx-background-color: #2d2e32;
+    -fx-background-radius: 4;
+    -fx-border-color: #242528;
+    -fx-border-radius: 4;
+    -fx-border-width: 1;
+    -fx-padding: 2;
+    -fx-spacing: 2;
+    -fx-alignment: center-left;
+}
+
+#skeletal-workspace #skeletal-hierarchy-pane .inspector-icon-button,
+#skeletal-workspace #skeletal-hierarchy-pane .tree-footer-menu {
+    -fx-background-color: #55575c;
+    -fx-background-insets: 0;
+    -fx-background-radius: 2.5;
+    -fx-border-radius: 2.5;
+    -fx-border-color: #65686f #47494e #3b3d42 #47494e;
+    -fx-border-width: 1;
+    -fx-effect: null;
+    -fx-min-width: 26;
+    -fx-pref-width: 26;
+    -fx-max-width: 26;
+    -fx-min-height: 24;
+    -fx-pref-height: 24;
+    -fx-max-height: 24;
+    -fx-padding: 0;
+}
+
+#skeletal-workspace #skeletal-hierarchy-pane .inspector-icon-button:hover,
+#skeletal-workspace #skeletal-hierarchy-pane .tree-footer-menu:hover {
+    -fx-background-color: #686b72;
+    -fx-border-color: #7b7e87 #585b62 #494b51 #585b62;
+}
+
+#skeletal-workspace #skeletal-hierarchy-pane .inspector-icon-button:disabled,
+#skeletal-workspace #skeletal-hierarchy-pane .tree-footer-menu:disabled {
+    -fx-background-color: #3f4045;
+    -fx-border-color: #35363a;
+    -fx-opacity: 0.42;
+}
+
+#skeletal-workspace #skeletal-hierarchy-pane .inspector-icon-danger:hover {
+    -fx-background-color: #7a4547;
+    -fx-border-color: #96575a #633638 #542d2f #633638;
+}
+
+#skeletal-workspace #skeletal-hierarchy-pane .tree-footer-menu > .label {
+    -fx-padding: 0;
+    -fx-alignment: center;
+}
+
+#skeletal-workspace #skeletal-hierarchy-pane .tree-footer-menu > .arrow-button {
+    -fx-padding: 0;
+    -fx-min-width: 0;
+    -fx-pref-width: 0;
+    -fx-max-width: 0;
+}
+
+#skeletal-workspace #skeletal-hierarchy-pane .tree-footer-menu > .arrow-button > .arrow {
+    -fx-shape: "";
+    -fx-padding: 0;
 }

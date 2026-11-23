@@ -11,6 +11,28 @@ from build import digest
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
+# A selected scene instance must round-trip through stdio, live HTTP and native undo.
+async def check_selected_instance(call, project_id, project):
+    disk_hash = digest(project / 'probe.collection')
+    before = await call('editor_selection', project_id=project_id)
+    assert before['path'] == '/probe.collection' and len(before['nodes']) == 1
+    selected = before['nodes'][0]
+    assert selected['label'] == 'selected-probe'
+    def guard(snapshot):
+        return dict(project_id=project_id, path=snapshot['path'], editorSessionId=snapshot['editorSessionId'],
+                    expectedRevision=snapshot['editorGraphRevision'], expectedHistory=snapshot['historyRevision'])
+    operation = 'move-selection-' + uuid.uuid4().hex
+    position = [23.0, -7.0, 11.0]
+    applied = await call('editor_selection_edit', **guard(before), operation_id=operation,
+                         changes=[dict(ref=selected['ref'], property='position', value=position)])
+    current = await call('editor_selection', project_id=project_id)
+    assert current['nodes'] == applied['nodes'] and current['nodes'][0]['values']['position'] == position
+    assert digest(project / 'probe.collection') == disk_hash
+    undone = await call('editor_history', **guard(current), transactionId=operation, action='undo',
+                        operation_id=operation + '-undo')
+    assert undone['nodes'] == before['nodes']
+
+
 # Real graph snapshots and edits must affect isolated runtime pixels while original disk bytes remain unchanged.
 async def main(project):
     directory=ROOT/'tmp/automation-editor-verification'/uuid.uuid4().hex
@@ -33,6 +55,7 @@ async def main(project):
                     await asyncio.sleep(.1)
                 raise AssertionError('Editor snapshot build timed out')
             pid=(await call('project_discover'))['projects'][0]['project_id']
+            await check_selected_instance(call, pid, project)
             def guard(snapshot):
                 return {'project_id':pid,'path':'/probe.gui','editorSessionId':snapshot['editorSessionId'],
                         'expectedRevision':snapshot['editorGraphRevision'],'expectedHistory':snapshot['historyRevision']}

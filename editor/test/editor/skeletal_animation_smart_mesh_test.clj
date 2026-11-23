@@ -158,3 +158,40 @@
           (is (= (data/export-spine-data (:document first-result))
                  (json/read-str (data/export-spine-json (:document first-result)))))))
       (finally (.delete file)))))
+
+;; Preview insert/delete/move must preserve bone keys and weighted FFD through
+;; export, including interior vertices, without re-running the external tool.
+(deftest trace-topology-edit-test
+  (let [doc (-> (data/import-spine-json (json/write-str (assoc-in source ["skins" 0 "attachments" "body" "body"] mesh-attachment)))
+                (data/set-deform-keyframe "idle" "body" 0.5 [1.0 2.0 3.0 4.0 5.0 6.0] "linear"))
+        before {:document doc :preview (get-in doc [:slots 0 :attachment]) :report {"vertices" 3}}
+        added (smart/revise-trace before "body" {:op :insert :point [0.25 0.25]})
+        moved (smart/revise-trace added "body" (assoc (get-in added [:preview :uvs]) 6 0.3))
+        deleted (smart/revise-trace moved "body" {:op :delete :selection #{3}})]
+    (is (= 4 (get-in added [:report "vertices"])))
+    (is (= 4 (count (get-in moved [:preview :weights]))))
+    (is (= 3 (get-in deleted [:report "vertices"])))
+    (doseq [result [added moved deleted]]
+      (is (= (:bones doc) (:bones (:document result))))
+      (is (= (mapv :tracks (:animations doc)) (mapv :tracks (:animations (:document result)))))
+      (is (get-in result [:report "manual"]))
+      (is (data/import-spine-json (data/export-spine-json (:document result)))))
+    (is (thrown? clojure.lang.ExceptionInfo (smart/revise-trace before "body" {:op :delete :selection #{0}})))
+    (is (= 3 (count (get-in before [:preview :weights]))))))
+
+;; Create can extend the hull inside the image, and dragging an edge can add
+;; endpoints atomically. Interior edges remain removable and exportable.
+(deftest trace-create-and-connect-test
+  (let [doc (data/import-spine-json (json/write-str (assoc-in source ["skins" 0 "attachments" "body" "body"] mesh-attachment)))
+        before {:document doc :preview (get-in doc [:slots 0 :attachment]) :report {"vertices" 3}}
+        outside (smart/revise-trace before "body" {:op :insert :point [0.8 0.8]})
+        connected (smart/revise-trace before "body" {:op :connect :start 0 :end [0.25 0.25]})
+        edge (first (filterv #(contains? (set %) 3) (get-in connected [:preview :constrained-edges])))
+        disconnected (smart/revise-trace connected "body" {:op :disconnect :edge edge})]
+    (is (= 4 (get-in outside [:report "vertices"])))
+    (is (= 4 (get-in connected [:report "vertices"])))
+    (is (some? edge))
+    (is (not (contains? (set (get-in disconnected [:preview :constrained-edges])) edge)))
+    (doseq [result [outside connected disconnected]]
+      (is (= (:bones doc) (:bones (:document result))))
+      (is (data/import-spine-json (data/export-spine-json (:document result)))))))

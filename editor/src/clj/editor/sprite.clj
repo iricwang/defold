@@ -201,12 +201,43 @@
     :attributes (graphics/vertex-attribute-overrides->save-values vertex-attribute-overrides material-attribute-infos)
     :textures (mapv #(update % :texture resource/proj-path) textures)))
 
+(defn- sprite-aabb [size anim-pivot]
+  (let [[^double width ^double height ^double depth] size
+        [pivot-x pivot-y] (or anim-pivot [0.0 0.0])
+        half-width (* 0.5 width)
+        half-height (* 0.5 height)
+        half-depth (* 0.5 depth)
+        min-x (- (* (- width) (double pivot-x)) half-width)
+        min-y (- (* (- height) (double pivot-y)) half-height)]
+    (geom/make-aabb (Point3d. min-x min-y (- half-depth))
+                    (Point3d. (+ min-x width) (+ min-y height) half-depth))))
+
+(defn preview-sprite-renderable [visibility-aabb user-data prop-kw->override-value]
+  (let [size-override (:size prop-kw->override-value)
+        size-mode-override (:size-mode prop-kw->override-value)
+        next-size (or size-override (:size user-data))
+        next-size-mode (or size-mode-override (:size-mode user-data))
+        slice9 (:slice9 user-data)
+        first-animation (or (:animation user-data)
+                            (:animation (first (:scene-infos user-data))))
+        anim-pivot (some-> first-animation :frames first :pivot)
+        next-aabb (if size-override
+                    (sprite-aabb next-size anim-pivot)
+                    visibility-aabb)
+        next-user-data (cond-> user-data
+                         size-override (assoc :size next-size)
+                         size-mode-override (assoc :size-mode next-size-mode)
+                         (or size-override size-mode-override)
+                         (assoc :quad-count (quad-count next-size-mode slice9)))]
+    [next-aabb next-user-data]))
+
 (g/defnk produce-scene
   [_node-id aabb material-shader scene-infos blend-mode size-mode size slice9 material-attribute-infos vertex-attribute-bytes]
   (let [first-animation (:animation (first scene-infos))]
     (cond-> {:node-id _node-id
              :aabb aabb
              :renderable {:render-fn render-sprites
+                          :preview-fn preview-sprite-renderable
                           :batch-key [(mapv :gpu-texture scene-infos) blend-mode material-shader]
                           :select-batch-key _node-id
                           :tags #{:sprite}
@@ -223,6 +254,7 @@
              :children [{:node-id _node-id
                          :aabb aabb
                          :renderable {:render-fn render-sprite-outlines
+                                      :preview-fn preview-sprite-renderable
                                       :batch-key [outline-shader]
                                       :tags #{:sprite :outline}
                                       :select-batch-key _node-id
@@ -592,23 +624,11 @@
   (input copied-nodes g/Any :array :cascade-delete)
 
   (output aabb AABB (g/fnk [size ^:try scene-infos]
-                      (let [[^double width ^double height ^double depth] size
-                            first-animation (when-not (g/error-value? scene-infos)
+                      (let [first-animation (when-not (g/error-value? scene-infos)
                                               (:animation (first scene-infos)))
                             anim-pivot (when first-animation
-                                         (get-in first-animation [:frames 0 :pivot]))
-                            [pivot-x pivot-y] (if anim-pivot
-                                                anim-pivot
-                                                [0.0 0.0])
-                            half-width (* 0.5 width)
-                            half-height (* 0.5 height)
-                            half-depth (* 0.5 depth)
-
-                            ; Adjusted calculations for min-x and min-y
-                            min-x (- (* (- width) pivot-x) half-width)
-                            min-y (- (* (- height) pivot-y) half-height)]
-                        (geom/make-aabb (Point3d. min-x min-y (- half-depth))
-                                        (Point3d. (+ min-x width) (+ min-y height) half-depth)))))
+                                         (get-in first-animation [:frames 0 :pivot]))]
+                        (sprite-aabb size anim-pivot))))
   (output save-value g/Any produce-save-value)
   (output scene g/Any :cached produce-scene)
   (output build-targets g/Any :cached produce-build-targets)

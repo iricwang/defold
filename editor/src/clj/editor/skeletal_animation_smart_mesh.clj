@@ -228,17 +228,6 @@
       "mesh" (rebuild! document project-root slot settings nil nil)
       (throw (ex-info "请选择图片或源网格附件进行描绘。" {})))))
 
-(defn revise-trace [result slot-id uvs]
-  (let [document (:document result)
-        slot (coll/first-where #(= slot-id (:id %)) (:slots document))
-        n (quot (count uvs) 2)
-        topology (:mesh (mesh/triangulate {:type "mesh" :uvs uvs :vertices uvs :triangles []} (vec (range n))))
-        revised (rebuild! document nil slot nil
-                          {"attachment" {"uvs" uvs "triangles" (:triangles topology)
-                                         "edges" (coll/into-> (range n) [] (mapcat #(vector (* 2 %) (* 2 (mod (inc %) n)))))}
-                           "report" (assoc (:report result) "manual" true)} (::exported result))]
-    (assoc revised :preview (:attachment (coll/first-where #(= slot-id (:id %)) (:slots (:document revised)))))))
-
 (defn refine-trace
   "Transfer a proposed UV topology through the same FFD/linked-mesh remapper."
   [result slot-id topology]
@@ -249,9 +238,80 @@
                              "edges" (coll/into-> (:constrained-edges topology) [] (mapcat #(mapv (fn [i] (* 2 i)) %)))}
                "report" (:report result)} (::exported result))))
 
+(defn- insert-trace-vertex [topology point]
+  (let [points (vec (partitionv 2 (:uvs topology)))
+        cross (fn cross [[ax ay] [bx by] [cx cy]]
+                (- (* (- bx ax) (- cy ay)) (* (- by ay) (- cx ax))))
+        inside (coll/any? (fn contains-point [[a b c]]
+                            (let [signs [(cross (points a) (points b) point)
+                                         (cross (points b) (points c) point)
+                                         (cross (points c) (points a) point)]]
+                              (or (coll/every? #(>= % -1.0e-9) signs)
+                                  (coll/every? #(<= % 1.0e-9) signs))))
+                          (partitionv 3 (:triangles topology)))]
+    (if inside
+      (mesh/insert-vertex topology point)
+      (let [layout (mesh/spine-export-layout topology)
+            boundary (mapv ffirst (subvec (:vertex-map layout) 0 (:hull layout)))
+            edges (mapv vector boundary (conj (subvec boundary 1) (first boundary)))
+            distance (fn distance-to-edge [[a b]]
+                       (let [[ax ay] (points a) [bx by] (points b) [x y] point
+                             dx (- bx ax) dy (- by ay)
+                             t (max 0.0 (min 1.0 (/ (+ (* (- x ax) dx) (* (- y ay) dy))
+                                                    (max 1.0e-12 (+ (* dx dx) (* dy dy))))))]
+                         (Math/hypot (- x (+ ax (* t dx))) (- y (+ ay (* t dy))))))
+            edge (first (sort-by distance edges))
+            index (.indexOf ^java.util.List boundary (first edge))
+            vertex (count points)
+            hull (into (conj (subvec boundary 0 (inc index)) vertex) (subvec boundary (inc index)))
+            topology (-> topology
+                         (update :uvs into point) (update :vertices into point)
+                         (update :constrained-edges
+                                 (fn replace-hull-edge [constraints]
+                                   (coll/into-> constraints [[(first edge) vertex] [vertex (second edge)]]
+                                     (remove #(= (set edge) (set %)))))))]
+        (mesh/triangulate topology hull)))))
+
+(defn revise-trace
+  "Edit preview UV topology, preserving weights, FFD and linked attachments."
+  [result slot-id edit]
+  (let [attachment (:attachment (coll/first-where #(= slot-id (:id %)) (:slots (:document result))))
+        topology (assoc (select-keys attachment [:type :uvs :triangles :constrained-edges])
+                   :vertices (:uvs attachment))
+        changed (if (map? edit)
+                  (:mesh (case (:op edit)
+                           :insert (let [inserted (insert-trace-vertex topology (:point edit))]
+                                     (if-not (:target edit)
+                                       inserted
+                                       (let [index (quot (count (:uvs topology)) 2)
+                                             move-point (fn move-inserted-point [values]
+                                                          (assoc values (* 2 index) (first (:target edit))
+                                                                 (inc (* 2 index)) (second (:target edit))))]
+                                         (update inserted :mesh #(-> % (update :uvs move-point) (update :vertices move-point))))))
+                           :delete (mesh/delete-vertices topology (:selection edit))
+                           :disconnect (mesh/disconnect-vertices topology (:edge edit))
+                           :connect (let [resolve-point (fn resolve-point [mesh endpoint]
+                                                          (if (integer? endpoint)
+                                                            [mesh endpoint]
+                                                            [(:mesh (insert-trace-vertex mesh endpoint)) (quot (count (:uvs mesh)) 2)]))
+                                          [topology start] (resolve-point topology (:start edit))
+                                          [topology end] (resolve-point topology (:end edit))]
+                                      (mesh/connect-vertices topology [start end]))))
+                  (do
+                    (when-not (= (count edit) (count (:uvs topology)))
+                      (throw (ex-info "Moving vertices cannot change the vertex count." {})))
+                    (assoc topology :vertices edit :uvs edit)))
+        layout (mesh/spine-export-layout changed)
+        topology (assoc (:mesh layout) :constrained-edges
+                        (mapv (fn [[a b]] [(quot a 2) (quot b 2)]) (partitionv 2 (:edges layout))))
+        topology (:mesh (mesh/triangulate topology (vec (range (:hull layout)))))
+        revised (refine-trace (update result :report assoc "manual" true) slot-id topology)]
+    (assoc revised :preview (:attachment (coll/first-where #(= slot-id (:id %)) (:slots (:document revised)))))))
+
 (defn trace-proposer
-  "A preview owns its immutable source and a bounded result cache. Image edits
-  invalidate proposals; closing the panel releases the retained documents."
+  "A preview owns its immutable source and a bounded result cache.
+
+  Image edits invalidate proposals; closing releases the retained documents."
   [document project-root slot-id]
   (let [slot (coll/first-where #(= slot-id (:id %)) (:slots document))
         file (io/file project-root (string/replace (get-in slot [:attachment :path]) #"^/" ""))

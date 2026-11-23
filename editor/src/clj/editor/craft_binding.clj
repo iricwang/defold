@@ -145,7 +145,9 @@
                                    (http-server/json-response {:error (merge {:code "RECOVERY_REQUIRED" :message (ex-message error)} (ex-data error))} 409))
                                  (catch Exception _
                                    (http-server/json-response {:error {:code "PROTOCOL_UNSUPPORTED" :message "Invalid structured adapter request"}} 400))))}]))
-        {"/automation/v1/snapshot" (fn [request] (ui/run-now (automation-editor/snapshot service (:path request))))
+        {"/automation/v1/selection" (fn [_] (ui/run-now (automation-editor/selection service)))
+         "/automation/v1/selection/edit" (fn [request] (ui/run-now (automation-editor/edit-selection! service request)))
+         "/automation/v1/snapshot" (fn [request] (ui/run-now (automation-editor/snapshot service (:path request))))
          "/automation/v1/edit" (fn [request] (ui/run-now (automation-editor/edit! service request)))
          "/automation/v1/history" (fn [request] (ui/run-now (automation-editor/history! service request)))
          "/craft/v1/project" (fn [_] (ui/run-now (craft-project/describe service)))

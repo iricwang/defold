@@ -88,7 +88,18 @@ public class Main {
         properties.putIfAbsent("javafx.animation.pulse", animation != null ? animation : detected);
     }
 
+    static void configureGraphicsPipeline(Properties properties, String osName) {
+        // JavaFX 27 defaults to the Metal pipeline on macOS, where PopupWindow
+        // surfaces (ComboBox, ChoiceBox, MenuButton, ContextMenu, Popup) can
+        // stay invisible while logically open (JDK-8371781). Prefer ES2 with
+        // software fallback unless the user explicitly overrides prism.order.
+        if (osName != null && osName.toLowerCase(Locale.ROOT).contains("mac")) {
+            properties.putIfAbsent("prism.order", "es2,sw");
+        }
+    }
+
     public static void main(String[] args) throws IOException {
+        configureGraphicsPipeline(System.getProperties(), System.getProperty("os.name", ""));
         int[] displayRates = new int[0];
         try {
             displayRates = displayRefreshRates();

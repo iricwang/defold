@@ -64,15 +64,15 @@
            [javafx.beans.value ChangeListener]
            [javafx.collections FXCollections ListChangeListener]
            [javafx.embed.swing SwingFXUtils]
-           [javafx.geometry Insets Orientation Pos]
+           [javafx.geometry Insets Orientation Pos Side]
            [javafx.scene Node]
            [javafx.scene.canvas Canvas GraphicsContext]
-           [javafx.scene.control Button ButtonType CheckBox ComboBox CustomMenuItem Dialog Label ListView MenuButton MenuItem SelectionMode ScrollPane ScrollPane$ScrollBarPolicy Separator Slider SplitPane Tab TabPane TabPane$TabClosingPolicy TextField ToggleButton ToolBar Tooltip TreeItem TreeView]
+           [javafx.scene.control Button ButtonType CheckBox CheckMenuItem ComboBox ContentDisplay ContextMenu CustomMenuItem Dialog Label ListView MenuButton MenuItem SelectionMode ScrollPane ScrollPane$ScrollBarPolicy Separator SeparatorMenuItem Slider SplitPane Tab TabPane TabPane$TabClosingPolicy TextField ToggleButton ToolBar Tooltip TreeItem TreeView]
            [javafx.scene.image Image]
            [javafx.scene.input KeyCode MouseButton MouseEvent ScrollEvent]
-           [javafx.scene.layout AnchorPane BorderPane GridPane HBox Priority StackPane VBox]
+           [javafx.scene.layout AnchorPane BorderPane GridPane HBox Priority Region StackPane VBox]
            [javafx.scene.paint Color]
-           [javafx.scene.shape SVGPath]
+           [javafx.scene.shape Circle SVGPath]
            [javafx.scene.text Font Text]
            [javafx.stage FileChooser FileChooser$ExtensionFilter]
            [javafx.util StringConverter]
@@ -194,7 +194,8 @@
     box))
 
 (defn- number-field [id value action]
-  (let [field (identify! (TextField. (format "%.3f" (double value))) id)
+  (let [field (doto (identify! (TextField. (format "%.3f" (double value))) id)
+                (ui/add-style! "inspector-number-field"))
         last-text (atom (.getText field))
         gesture (atom nil)
         commit (fn commit-number []
@@ -300,10 +301,62 @@
       (message! context (.getMessage e))
       nil)))
 
+(defn- resource-node-at [context evaluation-context]
+  (let [basis (:basis evaluation-context)
+        view-node (:view-node @(:state context))
+        node (if view-node
+               (when (g/node-exists? basis view-node)
+                 (g/node-value view-node :resource-node evaluation-context))
+               (:resource-node context))]
+    (when (and node (g/node-exists? basis node)) node)))
+
+(defn- current-resource-node [context]
+  (g/with-auto-evaluation-context evaluation-context
+    (resource-node-at context evaluation-context)))
+
+(defn- baseline-document [context]
+  ;; Read from one graph basis: resource sync can replace nodes.
+  (g/with-auto-evaluation-context evaluation-context
+    (if-let [node (resource-node-at context evaluation-context)]
+      (g/node-value node :document evaluation-context)
+      (throw (ex-info "Skeletal resource reloaded or unavailable."
+                      {:type ::resource-unavailable})))))
+
 (defn- document [context]
   (or (:draft @(:state context))
-      (tools/pending-document @(:state context) (g/node-value (:resource-node context) :document))
-      (g/node-value (:resource-node context) :document)))
+      (let [baseline (baseline-document context)]
+        (or (tools/pending-document @(:state context) baseline) baseline))))
+
+(defn- synchronize-resource! [context]
+  (when-let [node (current-resource-node context)]
+    (let [state @(:state context)
+          previous (:bound-resource-node state (:resource-node context))]
+      (when (not= previous node)
+        ;; Never replay a gesture captured against a deleted resource onto its
+        ;; replacement. Retain interrupted edits for recovery, outside undo.
+        (swap! (:state context)
+               (fn rebind-resource [state]
+                 (cond-> (-> state
+                             (dissoc :draft :drag :pending-pose :discarded-pose :pose-undo :pose-redo
+                                     :draw-token :timeline-token :inspector-token)
+                             (assoc :bound-resource-node node :playing false))
+                   (or (:draft state) (:pending-pose state))
+                   (assoc :interrupted-resource-edit
+                     (select-keys state [:draft :drag :pending-pose :discarded-pose :pose-undo :pose-redo])))))
+        (when-let [canvas (:canvas context)]
+          (when-let [pending (ui/user-data canvas ::drag-input)]
+            (reset! pending nil)))))
+    node))
+
+(defn- install-resource-guard! [context]
+  ;; Intercept at the parent before the workspace's specific shortcut filters.
+  (let [^Node root (:root context)
+        ^Node host (or (.getParent root) root)
+        guard (ui/event-handler event
+                (when-not (synchronize-resource! context)
+                  (.consume ^javafx.event.Event event)))]
+    (.addEventFilter host javafx.scene.input.InputEvent/ANY guard)
+    (.addEventFilter host javafx.event.ActionEvent/ANY guard)))
 
 (defn- require-editable-preview! [context]
   (let [state @(:state context)]
@@ -311,12 +364,12 @@
       (throw (ex-info (tr context "mix-readonly") {})))))
 
 (defn- commit! [context doc]
-  (when-not (= doc (g/node-value (:resource-node context) :document))
+  (when-not (= doc (baseline-document context))
     (require-editable-preview! context)
     (data/validate-document doc)
     (g/transact (concat (g/operation-label (localization/message "skeletal.edit"))
                         (when-let [sequence (:operation-sequence context)] (g/operation-sequence sequence))
-                        (g/set-property (:resource-node context) :document doc))))
+                        (g/set-property (current-resource-node context) :document doc))))
   (swap! (:state context) dissoc :draft :pending-pose :pose-undo :pose-redo :discarded-pose))
 
 (defn- entity [entities id]
@@ -390,7 +443,7 @@
   (attempt! context
             #(let [_ (when (and (:setup-only context) (not= "setup" (:mode @(:state context))))
                        (throw (ex-info (tr context "setup-edit-only") {})))
-                   doc (g/node-value (:resource-node context) :document)]
+                   doc (baseline-document context)]
                (require-current-inspector! context doc)
                ;; A field can lose focus after playback switches the attachment.
                ;; Recheck at commit time, including controls from the previous inspector.
@@ -413,7 +466,7 @@
   (if (and (= "animate" (:mode @(:state context))) (false? (:auto-key @(:state context))))
     (do
       (data/validate-document doc)
-      (swap! (:state context) tools/stage-pose (g/node-value (:resource-node context) :document) doc))
+      (swap! (:state context) tools/stage-pose (baseline-document context) doc))
     (commit! context doc)))
 
 (defn- pose-change! [context f]
@@ -515,9 +568,25 @@
                                          (assoc (coll/into-> images {} (remove (fn [[old-key _]] (= (first old-key) (first key))))) key image)))
               image)))))))
 
+(defn- hidden-bone-ids [doc hidden]
+  (if-not (pos? (count hidden))
+    #{}
+    (let [parents (coll/into-> (:bones doc) {} (map (juxt :id :parent)))]
+      (coll/into-> (:bones doc) #{}
+        (filter (fn bone-hidden? [{:keys [id]}]
+                  (loop [current id]
+                    (cond
+                      (nil? current) false
+                      (contains? hidden current) true
+                      :else (recur (get parents current))))))
+        (map :id)))))
+
 (defn- render-slots [context doc sampled evaluated]
   (let [context (assoc context :sampled-slots sampled :sampled-deforms (:deforms sampled))
         transforms (:transforms evaluated)
+        state (when-let [s (:state context)] @s)
+        hidden-bones (hidden-bone-ids doc (:hidden-bones state))
+        hidden-slots (or (:hidden-slots state) #{})
         active-bones (get evaluated :active-bone-ids (set (mapv :id (:bones evaluated))))]
     (mapv (fn [slot]
             (let [attachment (:attachment slot)
@@ -528,7 +597,10 @@
                                               {:uvs (vec (partitionv 2 (if (= "mesh" type) (:uvs attachment) [0.0 0.0 1.0 0.0 1.0 1.0 0.0 1.0])))
                                                :triangles (vec (partitionv 3 (if (= "mesh" type) (:triangles attachment) [0 1 2 0 2 3])))})))]
               (cond
-                (or (not (contains? active-bones (:bone slot))) (nil? attachment))
+                (or (not (contains? active-bones (:bone slot)))
+                    (contains? hidden-bones (:bone slot))
+                    (contains? hidden-slots (:id slot))
+                    (nil? attachment))
                 {:id (:id slot) :marker true}
 
                 (= "clipping" type)
@@ -856,6 +928,18 @@
               (let [[ax ay] (points a) [bx by] (points b)]
                 (.moveTo gc ax ay) (.lineTo gc bx by)))
             (.stroke gc))))
+      (when (and mesh-selected editing-mesh)
+        (let [edges (get-in (selected-slot context doc) [:attachment :constrained-edges])]
+          (.setLineWidth gc 1.5)
+          (doseq [[a b :as edge] edges]
+            (let [[ax ay] (points a) [bx by] (points b)]
+              (.setStroke gc (if (= (set edge) (set (:mesh-edge state))) Color/WHITE (Color/web "#e9ab58")))
+              (.strokeLine gc ax ay bx by))))
+        (when-let [[a b] (:mesh-edge state)]
+          (when (and (< a (count points)) (< b (count points)))
+            (let [[ax ay] (points a) [bx by] (points b)]
+              (.setStroke gc Color/WHITE) (.setLineWidth gc 2.0)
+              (.strokeLine gc ax ay bx by)))))
       (when mesh-selected
         (doseq [[index [x y]] (map-indexed vector points)]
           (.setFill gc (if (and editing-mesh (contains? (:vertices state #{(:vertex state)}) index)) Color/WHITE (Color/web "#85eceb")))
@@ -923,43 +1007,44 @@
         (.setStroke gc (Color/web "#d9d9d9"))
         (.setLineWidth gc 1.0)
         (.strokeOval gc (- x radius) (- y radius) (* radius 2) (* radius 2))))
-    (when (not (false? (:show-bones state)))
-      (doseq [bone (sort-by #(contains? highlighted-bones (:id %)) bones)
-              :when (contains? active-bones (:id bone))
-              :let [matrix (get transforms (:id bone))
-                    origin (screen context (point matrix [0.0 0.0]))
-                    [ex ey :as tip] (screen context (point matrix [(double (:length bone)) 0.0]))
-                    active (contains? highlighted-bones (:id bone))
-                    hovered (= hovered-bone (:id bone))]]
-        (draw-bone! gc origin tip active hovered
-                    (when (and (= "weights" (:tool state))
-                               (coll/any? #{(:id bone)} (mesh/binding-bones (:attachment (selected-slot context doc)))))
-                      (weight-color (:id bone))))
-        (when (and (not (contains? control-ids (:id bone))) (or active hovered (:show-names state)))
+    (let [hidden-bones (hidden-bone-ids doc (:hidden-bones state))]
+      (when (not (false? (:show-bones state)))
+        (doseq [bone (sort-by #(contains? highlighted-bones (:id %)) bones)
+                :when (and (contains? active-bones (:id bone)) (not (contains? hidden-bones (:id bone))))
+                :let [matrix (get transforms (:id bone))
+                      origin (screen context (point matrix [0.0 0.0]))
+                      [ex ey :as tip] (screen context (point matrix [(double (:length bone)) 0.0]))
+                      active (contains? highlighted-bones (:id bone))
+                      hovered (= hovered-bone (:id bone))]]
+          (draw-bone! gc origin tip active hovered
+                      (when (and (= "weights" (:tool state))
+                                 (coll/any? #{(:id bone)} (mesh/binding-bones (:attachment (selected-slot context doc)))))
+                        (weight-color (:id bone))))
+          (when (and (not (contains? control-ids (:id bone))) (or active hovered (:show-names state)))
+            (.setFont gc (Font/font 11.0))
+            (.fillText gc (:id bone) (+ ex 8.0) (- ey 5.0)))))
+      (when-not (false? (:show-bones state))
+        (doseq [[id kind] (coll/into-> (rig-links context doc) {}
+                            (mapcat (fn [{:keys [kind controls]}] (mapv #(vector % kind) controls))))
+                :when (and (contains? active-bones id) (not (contains? hidden-bones id)))
+                :let [[x y] (screen context (point (get transforms id) [0.0 0.0]))
+                      active (or (= selected id) (= hovered-bone id))
+                      color (Color/web (if (= kind :ik) "#ffcc70" "#78e8ed"))]]
+          (.setFill gc (Color/web "#35383a"))
+          (.setStroke gc color)
+          (.setLineWidth gc (if active 2.5 1.5))
+          (.fillOval gc (- x 10.0) (- y 10.0) 20.0 20.0)
+          (.strokeOval gc (- x 10.0) (- y 10.0) 20.0 20.0)
+          (.strokeLine gc (- x 4.0) y (+ x 4.0) y)
+          (.strokeLine gc x (- y 4.0) x (+ y 4.0))
+          (.setFill gc color)
           (.setFont gc (Font/font 11.0))
-          (.fillText gc (:id bone) (+ ex 8.0) (- ey 5.0)))))
-    (when-not (false? (:show-bones state))
-      (doseq [[id kind] (coll/into-> (rig-links context doc) {}
-                          (mapcat (fn [{:keys [kind controls]}] (mapv #(vector % kind) controls))))
-              :when (contains? active-bones id)
-              :let [[x y] (screen context (point (get transforms id) [0.0 0.0]))
-                    active (or (= selected id) (= hovered-bone id))
-                    color (Color/web (if (= kind :ik) "#ffcc70" "#78e8ed"))]]
-        (.setFill gc (Color/web "#35383a"))
-        (.setStroke gc color)
-        (.setLineWidth gc (if active 2.5 1.5))
-        (.fillOval gc (- x 10.0) (- y 10.0) 20.0 20.0)
-        (.strokeOval gc (- x 10.0) (- y 10.0) 20.0 20.0)
-        (.strokeLine gc (- x 4.0) y (+ x 4.0) y)
-        (.strokeLine gc x (- y 4.0) x (+ y 4.0))
-        (.setFill gc color)
-        (.setFont gc (Font/font 11.0))
-        (let [text (str (tr context (if (= kind :ik) "rig-ik-controller" "rig-path-controller")) " · " id)
-              text-width (preview-value context [:control-label id] id text
-                                        (fn measure-controller-label []
-                                          (.getWidth (.getLayoutBounds (doto (Text. text) (.setFont (Font/font 11.0)))))))
-              label-x (max 4.0 (min (+ x 14.0) (- width text-width 4.0)))]
-          (.fillText gc text label-x (max 12.0 (- y 14.0)) (max 1.0 (- width 8.0))))))
+          (let [text (str (tr context (if (= kind :ik) "rig-ik-controller" "rig-path-controller")) " · " id)
+                text-width (preview-value context [:control-label id] id text
+                                          (fn measure-controller-label []
+                                            (.getWidth (.getLayoutBounds (doto (Text. text) (.setFont (Font/font 11.0)))))))
+                label-x (max 4.0 (min (+ x 14.0) (- width text-width 4.0)))]
+            (.fillText gc text label-x (max 12.0 (- y 14.0)) (max 1.0 (- width 8.0)))))))
     (when (and (not (:playing state)) (#{"move" "scale" "shear"} (:tool state)))
       (when-let [selected (selected-bone context doc)]
         (let [bone (entity bones (:id selected))
@@ -1221,7 +1306,7 @@
            (not (:binding @(:state context)))
            (= "mesh" (get-in (selected-slot context (document context)) [:attachment :type])))
     (select-weight-bones! context [id])
-    (swap! (:state context) assoc :selected-kind kind :selected id :selected-attachment nil :tree-selection nil :selected-bones (if (= :bone kind) #{id} #{}) :selected-slots (if (= :slot kind) #{id} #{}) :vertex 0 :vertices #{} :mesh-pivot nil :bind-bones nil :selected-key nil :selected-keys #{} :weight-picked-bones nil :inspector-token nil)))
+    (swap! (:state context) assoc :selected-kind kind :selected id :selected-attachment nil :tree-selection nil :selected-bones (if (= :bone kind) #{id} #{}) :selected-slots (if (= :slot kind) #{id} #{}) :vertex 0 :vertices #{} :mesh-edge nil :mesh-pivot nil :bind-bones nil :selected-key nil :selected-keys #{} :weight-picked-bones nil :inspector-token nil)))
 
 (declare tree-attachments select-tree-attachment! sync-tree-selection!)
 
@@ -1266,7 +1351,7 @@
             (fn []
               (when-not (= "setup" (:mode @(:state context)))
                 (throw (ex-info (tr context "setup-edit-only") {})))
-              (let [doc (g/node-value (:resource-node context) :document)
+              (let [doc (baseline-document context)
                     bone (or (selected-bone context doc) (first (:bones doc)))
                     ^File file (dialogs/make-file-dialog (tr context "attach-image") [["PNG" "*.png"]]
                                                          (io/file (:project-root context) "image.png")
@@ -1318,12 +1403,18 @@
   (let [doc (document context) slot (selected-slot context doc)
         result (operation (:attachment slot) (mesh-binding doc slot))]
     (commit! context (data/apply-mesh-edit doc (:id slot) result))
-    (swap! (:state context) assoc :vertices (:selection result)
+    (swap! (:state context) assoc :vertices (:selection result) :mesh-edge nil
            :vertex (or (first (sort (:selection result))) 0) :inspector-token nil)))
 
 (defn- delete-vertices! [context]
-  (attempt! context #(edit-mesh! context (fn [attachment _]
-                                           (mesh/delete-vertices attachment (:vertices @(:state context)))))))
+  (let [{:keys [mesh-edge vertices]} @(:state context)]
+    (when (or mesh-edge (pos? (count vertices)))
+      (attempt! context
+                #(edit-mesh! context (fn delete-mesh-selection [attachment _]
+                                       (if mesh-edge
+                                         (mesh/disconnect-vertices attachment mesh-edge)
+                                         (mesh/delete-vertices attachment vertices)))))
+      (swap! (:state context) dissoc :mesh-edge))))
 
 (defn- transform-animation-vertices [context doc selection transform]
   (let [slot (selected-slot context doc)
@@ -1468,7 +1559,7 @@
                                    (mesh-binding doc slot))]
     (data/apply-mesh-edit doc (:id slot) result)))
 
-(declare background-io! ensure-animation trace-mesh! set-key!)
+(declare background-io! ensure-animation trace-mesh! open-mesh-preview! set-key!)
 
 (defn- rebuild-mesh! [context operation]
   (attempt! context
@@ -1512,7 +1603,7 @@
   (attempt! context
             (fn finish-binding []
               (let [{:keys [slot bones document]} (:binding @(:state context))
-                    current (g/node-value (:resource-node context) :document)
+                    current (baseline-document context)
                     target (entity (:slots current) slot)]
                 (when-not (and (= "setup" (:mode @(:state context))) (= document current)
                                (= "mesh" (get-in target [:attachment :type])) (pos? (count bones)))
@@ -1563,21 +1654,28 @@
 
 (defn- weight-setting [context id title value minimum maximum action]
   (let [^Slider slider (identify! (Slider. minimum maximum value) id)
-        ^TextField field (number-field (str id "-value") value
-                                       (fn set-weight-value [v] (.setValue slider (max minimum (min maximum v)))))]
-    (.setMinWidth slider 24.0) (.setPrefWidth slider 80.0)
-    (.setStyle field "-fx-min-width: 42; -fx-pref-width: 48; -fx-max-width: 48;")
-    (.setMinWidth field 42.0)
-    (.setPrefWidth field 48.0)
-    (.setMaxWidth field 48.0)
+        ^TextField field (doto (number-field (str id "-value") value
+                                             (fn set-weight-value [v] (.setValue slider (max minimum (min maximum v)))))
+                           (ui/add-style! "inspector-compact-number"))
+        title-label (doto (label (tr context title))
+                      (.setMinWidth 46.0)
+                      (.setPrefWidth 52.0)
+                      (.setMaxWidth 64.0)
+                      (ui/add-style! "inspector-field-label"))]
+    (.setMinWidth slider 24.0)
+    (.setPrefWidth slider 80.0)
+    (.setMinWidth field 48.0)
+    (.setPrefWidth field 54.0)
+    (.setMaxWidth field 58.0)
     (HBox/setHgrow slider Priority/ALWAYS)
     (.addListener (.valueProperty slider)
                   (reify ChangeListener
                     (changed [_ _ _ v]
                       (.setText field (format "%.1f" (double v)))
                       (action (double v)))))
-    (doto (row [(doto (label (tr context title)) (.setMinWidth 36.0)) field slider])
-      (.setMinWidth 0.0) (HBox/setHgrow Priority/ALWAYS))))
+    (doto (row [title-label field slider])
+      (.setMinWidth 0.0)
+      (HBox/setHgrow Priority/ALWAYS))))
 
 (defn- prune-preview! [context]
   (let [before (document context) slot (selected-slot context before)
@@ -1609,7 +1707,7 @@
                       (swap! (:state context) dissoc :draft)
                       (when (and (= ButtonType/OK (.getResult dialog)) after)
                         (attempt! context
-                                  #(if (= before (g/node-value (:resource-node context) :document))
+                                  #(if (= before (baseline-document context))
                                      (commit! context after)
                                      (throw (ex-info (tr context "weight-preview-stale") {}))))))))
     (preview)
@@ -1641,6 +1739,30 @@
                                                                                                  (mesh-binding before slot) (mesh-binding before source) (.isSelected overlap)))))))))
         (.show dialog)))))
 
+(defn- open-mesh-setup! [context slot-id attachment-key action]
+  (attempt! context
+            (fn open-setup-tool []
+              (let [doc (document context)
+                    slot (selected-slot context doc)
+                    setup-slot (entity (:slots doc) slot-id)]
+                (require-current-inspector! context doc)
+                (when-not (and (= slot-id (:id slot))
+                               (= attachment-key (:preview-attachment-key slot))
+                               (= (get-in slot [:attachment :name] slot-id)
+                                  (get-in setup-slot [:attachment :name] slot-id))
+                               (editable-preview-attachment context doc))
+                  (throw (ex-info (tr context "preview-attachment-readonly") {})))
+                (when (:pending-pose @(:state context))
+                  (throw (ex-info (tr context "mesh-setup-pending") {})))
+                (swap! (:state context) assoc :mode "setup" :playing false :tool "move"
+                       :vertices #{} :vertex 0 :selected-key nil :selected-keys #{}
+                       :mix-enabled false :mixer-enabled false :mix-transition nil :mix-state nil
+                       :inspector-token nil)
+                (action (dissoc context :inspector-selection :attachment-edit-key :sampled-slots))))))
+
+(defn- open-topology! [context]
+  (open-mesh-preview! context true))
+
 (defn- weights-inspector [context doc]
   (let [state @(:state context) binding (:binding state)
         slot (selected-slot context doc)
@@ -1663,7 +1785,7 @@
                        (set selected-bound)
                        (or (coll/not-empty (set (filterv (set ids) (vec (:weight-bones state))))) #{bone}))
         ^ListView bones (doto (identify! (ListView. (FXCollections/observableArrayList ^java.util.Collection ids)) "weight-bone-list")
-                          (.setPrefHeight 240.0) (.setMinHeight 120.0) (.setMaxHeight Double/MAX_VALUE))
+                          (.setPrefHeight 240.0) (.setMinHeight 120.0) (.setMaxHeight Double/MAX_VALUE) (.setFixedCellSize 26.0))
         run-edit (fn run-weight-edit [operation]
                    (attempt! context #(edit-mesh! context operation)))
         selection (mesh-selection context attachment)
@@ -1675,52 +1797,106 @@
                     (swap! (:state context) assoc :weight weight)
                     (run-edit (fn [mesh binding] (mesh/set-weight-group mesh selection active-bones weight binding (:locked-bones @(:state context) #{}))))))
         ^Slider slider (identify! (Slider. 0.0 100.0 (* 100.0 average)) "direct-weight-slider")
-        automatic (button context "auto-weights" "auto-weights"
-                          #(run-edit (fn [mesh binding]
-                                       (mesh/bind-weights mesh ids binding {:selection selection :max-influences (:weight-influence-limit @(:state context) 4)
-                                                                            :selected-bones (:weight-bones @(:state context))
-                                                                            :locked-bones (:locked-bones @(:state context) #{})}))))
-        smooth (button context "smooth-weights" "smooth-weights"
-                       #(run-edit (fn [mesh binding] (mesh/smooth-weights mesh selection 0.5 binding (:locked-bones @(:state context) #{})))))
-        prune (button context "prune-weights" "prune-weights"
-                      #(prune-preview! context))
-        remove (button context "unbind-bone" "unbind-bone"
-                       #(if binding (pick-binding! context :bone (.getSelectedItem (.getSelectionModel bones)))
-                            (run-edit (fn [mesh binding]
-                                        (mesh/change-binding mesh (filterv (complement (set selected-bound)) ids) binding)))))
-        bind-selected (doto (button context "bind-selected-bones" "bind-mesh"
-                                    #(run-edit (fn add-selected-bones [attachment binding]
-                                                 (mesh/change-binding attachment (into (vec ids) unbound) binding))))
+        automatic (properties/icon-button!
+                    (button context "auto-weights" "auto-weights"
+                            #(run-edit (fn [mesh binding]
+                                         (mesh/bind-weights mesh ids binding {:selection selection :max-influences (:weight-influence-limit @(:state context) 4)
+                                                                              :selected-bones (:weight-bones @(:state context))
+                                                                              :locked-bones (:locked-bones @(:state context) #{})}))))
+                    :auto-weights)
+        smooth (properties/icon-button!
+                 (button context "smooth-weights" "smooth-weights"
+                         #(run-edit (fn [mesh binding] (mesh/smooth-weights mesh selection 0.5 binding (:locked-bones @(:state context) #{})))))
+                 :smooth-weights)
+        prune (properties/icon-button!
+                (button context "prune-weights" "prune-weights"
+                        #(prune-preview! context))
+                :prune-weights)
+        remove (doto ^Button (properties/icon-action!
+                               (button context "unbind-bone" "unbind-bone"
+                                       #(if binding (pick-binding! context :bone (.getSelectedItem (.getSelectionModel bones)))
+                                            (run-edit (fn [mesh binding]
+                                                        (mesh/change-binding mesh (filterv (complement (set selected-bound)) ids) binding)))))
+                               :unbind-bone)
+                 (ui/add-style! "inspector-icon-danger"))
+        bind-selected (doto ^Button (properties/icon-action!
+                                      (button context "bind-selected-bones" "bind-mesh"
+                                              #(run-edit (fn add-selected-bones [attachment binding]
+                                                           (mesh/change-binding attachment (into (vec ids) unbound) binding))))
+                                      :bind-mesh)
+                        (ui/add-style! "inspector-action-primary")
                         (.setVisible (and (not binding) (pos? (count unbound))))
                         (.setManaged (and (not binding) (pos? (count unbound))))
                         (.setDisable (not editable)))
-        copy (button context "copy-weights" "copy-weights"
-                     #(swap! (:state context) assoc :weight-clipboard
-                             (mapv (fn [index] (coll/into-> (get (:weights attachment) index) {} (map (juxt :bone :weight)))) (sort selection))))
-        paste (button context "paste-weights" "paste-weights"
-                      #(run-edit (fn [mesh binding] (mesh/paste-weights mesh selection (:weight-clipboard @(:state context)) binding (:locked-bones @(:state context) #{})))))
-        swap (button context "swap-weights" "swap-weights"
-                     #(run-edit (fn [mesh binding]
-                                  (let [[a b] (vec active-bones)
-                                        copied (mapv (fn [index]
-                                                       (let [values (coll/into-> (get (:weights mesh) index) {} (map (juxt :bone :weight)))]
-                                                         (assoc values a (get values b 0.0) b (get values a 0.0)))) (sort selection))]
-                                    (mesh/paste-weights mesh selection copied binding (:locked-bones @(:state context) #{}))))))
-        update (doto (button context "update-bindings" "update-bindings" #(run-edit mesh/update-bindings))
+        copy (properties/icon-button!
+               (button context "copy-weights" "copy-weights"
+                       #(swap! (:state context) assoc :weight-clipboard
+                               (mapv (fn [index] (coll/into-> (get (:weights attachment) index) {} (map (juxt :bone :weight)))) (sort selection))))
+               :copy)
+        paste (properties/icon-button!
+                (button context "paste-weights" "paste-weights"
+                        #(run-edit (fn [mesh binding] (mesh/paste-weights mesh selection (:weight-clipboard @(:state context)) binding (:locked-bones @(:state context) #{})))))
+                :paste)
+        swap (properties/icon-button!
+               (button context "swap-weights" "swap-weights"
+                       #(run-edit (fn [mesh binding]
+                                    (let [[a b] (vec active-bones)
+                                          copied (mapv (fn [index]
+                                                         (let [values (coll/into-> (get (:weights mesh) index) {} (map (juxt :bone :weight)))]
+                                                           (assoc values a (get values b 0.0) b (get values a 0.0)))) (sort selection))]
+                                      (mesh/paste-weights mesh selection copied binding (:locked-bones @(:state context) #{}))))))
+               :swap)
+        update (doto ^Button (properties/icon-button!
+                               (button context "update-bindings" "update-bindings" #(run-edit mesh/update-bindings))
+                               :update-bindings)
                  (.setDisable (not (and editable weighted (not binding)))))
-        weld (doto (button context "weld-weights" "weld-weights" #(weld-weights! context))
+        weld (doto ^Button (properties/icon-button!
+                             (button context "weld-weights" "weld-weights" #(weld-weights! context))
+                             :weld-weights)
                (.setDisable (not (and editable weighted (not binding)))))
         ^ComboBox mode (choice "brush-mode" ["direct" "add" "subtract" "replace"] (:brush-mode state "direct")
-                               #(swap! (:state context) assoc :brush-mode % :tool "weights" :inspector-token nil))]
+                               #(swap! (:state context) assoc :brush-mode % :tool "weights" :inspector-token nil))
+        display-toggles (properties/icon-group
+                          (mapv (fn [[key title icon-kind default]]
+                                  (let [toggle (doto (identify! (ToggleButton. (tr context title)) title)
+                                                 (.setSelected (boolean (get state key default)))
+                                                 (.setOnAction (ui/event-handler event
+                                                                 (swap! (:state context) assoc key (.isSelected ^ToggleButton (.getSource event))))))]
+                                    (properties/icon-button! toggle icon-kind)))
+                                [[:weight-pies "weight-pies" :weight-pies true]
+                                 [:weight-overlay "weight-overlay" :weight-overlay false]
+                                 [:weight-selected-only "weight-selected-only" :weight-selected-only false]]))
+        direct-field (doto (number-field "direct-weight-percent" (* 100.0 average) assign!)
+                       (ui/add-style! "inspector-compact-number")
+                       (.setMinWidth 48.0) (.setPrefWidth 54.0) (.setMaxWidth 58.0)
+                       (.setDisable (not (and editable weighted (pos? (count active-bones))))))
+        mode-label (doto (label (tr context "weight-mode"))
+                     (.setMinWidth 46.0) (.setPrefWidth 52.0) (.setMaxWidth 64.0)
+                     (ui/add-style! "inspector-field-label"))
+        percent-label (doto (label (tr context "weight-percent"))
+                        (.setMinWidth 46.0) (.setPrefWidth 52.0) (.setMaxWidth 64.0)
+                        (ui/add-style! "inspector-field-label"))
+        bones-header (doto (HBox. 6.0)
+                       (.setAlignment Pos/CENTER_LEFT)
+                       (ui/add-style! "weight-list-header"))
+        bones-title (doto (label (tr context "weight-bones-label"))
+                      (.setMinWidth 0.0) (.setMaxWidth Double/MAX_VALUE))
+        bones-count (doto (label (str (count ids)))
+                      (ui/add-style! "weight-list-count"))
+        bones-footer (doto (HBox. 5.0)
+                       (.setAlignment Pos/CENTER_LEFT)
+                       (ui/add-style! "weight-footer-bar"))
+        bones-block (doto (VBox. 0.0) (.setMinWidth 0.0))]
     (when (:weight-picked-bones state)
       (swap! (:state context) assoc :weight-bones (set selected-bound)))
     (when (and (nil? (:weight-picked-bones state)) bone (not (contains? (or (coll/not-empty (:weight-bones state)) #{(:weight-bone state)}) bone)))
       (swap! (:state context) assoc :weight-bone bone))
     (properties/translate-choice! mode #(tr context %) {"direct" "weight-direct" "add" "weight-add" "subtract" "weight-subtract" "replace" "weight-replace" "smooth" "smooth-weights"})
     (.setMinWidth slider 30.0) (.setPrefWidth slider 90.0)
-    (.setPrefWidth mode 84.0) (.setMinWidth mode 70.0)
+    (.setPrefWidth mode 84.0) (.setMinWidth mode 70.0) (.setMaxWidth mode Double/MAX_VALUE)
     (HBox/setHgrow mode Priority/ALWAYS)
     (HBox/setHgrow slider Priority/ALWAYS)
+    (HBox/setHgrow bones-title Priority/ALWAYS)
     (.addListener (.valueChangingProperty slider)
                   (reify ChangeListener
                     (changed [_ _ was-changing changing]
@@ -1750,156 +1926,237 @@
                          (proxy [javafx.scene.control.ListCell] []
                            (updateItem [item empty-cell]
                              (proxy-super updateItem item empty-cell)
+                             (.setText ^javafx.scene.control.ListCell this nil)
                              (.setGraphic ^javafx.scene.control.ListCell this
                                           (when-not empty-cell
-                                            (let [marker (Button. (if (contains? (:locked-bones state) item) "▣" "■"))
-                                                  ^Color color (weight-color item)]
-                                              (.setStyle marker (format "-fx-text-fill: rgb(%d,%d,%d); -fx-padding: 0 3; -fx-font-size: 12;"
-                                                                        (int (* 255 (.getRed color))) (int (* 255 (.getGreen color))) (int (* 255 (.getBlue color)))))
-                                              (.setOnAction marker (ui/event-handler _
-                                                                     (swap! (:state context) update :locked-bones
-                                                                            (if (contains? (:locked-bones @(:state context)) item) disj (fnil conj #{})) item)
-                                                                     (swap! (:state context) assoc :inspector-token nil)))
-                                              marker)))
-                             (.setText ^javafx.scene.control.ListCell this
-                                       (when-not empty-cell
-                                         (let [values (mapv (fn [index] (:weight (coll/first-where #(= item (:bone %)) (get (:weights attachment) index)) 0.0))
-                                                            (sort selection))
-                                               value (first values)
-                                               uniform (coll/every? #(= value %) values)]
-                                           (str item (when (and (not binding) value)
-                                                       (if uniform (format "   %.1f%%" (* 100.0 value)) "   *")))))))))))
+                                            (let [locked (contains? (:locked-bones state) item)
+                                                  ^Color color (weight-color item)
+                                                  values (mapv (fn [index] (:weight (coll/first-where #(= item (:bone %)) (get (:weights attachment) index)) 0.0))
+                                                               (sort selection))
+                                                  value (first values)
+                                                  uniform (coll/every? #(= value %) values)
+                                                  ratio (if (and (not binding) value uniform) (max 0.0 (min 1.0 (double value))) 0.0)
+                                                  r (int (* 255.0 (.getRed color)))
+                                                  g (int (* 255.0 (.getGreen color)))
+                                                  b (int (* 255.0 (.getBlue color)))
+                                                  bar (doto (Region.)
+                                                        (.setMouseTransparent true)
+                                                        (.setStyle (format "-fx-background-color: rgba(%d,%d,%d,0.22); -fx-background-radius: 2;" r g b)))
+                                                  swatch (doto (Circle. 4.0)
+                                                           (.setFill color)
+                                                           (.setStroke (Color/web "#26282b"))
+                                                           (.setStrokeWidth 1.0))
+                                                  lock-button (doto (Button.)
+                                                                (.setFocusTraversable false)
+                                                                (.setContentDisplay ContentDisplay/GRAPHIC_ONLY)
+                                                                (.setGraphic (properties/icon (if locked :lock-closed :lock-open)))
+                                                                (.setTooltip (Tooltip. (tr context "lock-weight-bone")))
+                                                                (ui/add-style! "weight-lock-button")
+                                                                (.setOnAction (ui/event-handler _
+                                                                                (swap! (:state context) update :locked-bones
+                                                                                       (if (contains? (:locked-bones @(:state context)) item) disj (fnil conj #{})) item)
+                                                                                (swap! (:state context) assoc :inspector-token nil))))
+                                                  name-label (doto (Label. (str item))
+                                                               (.setMinWidth 0.0) (.setMaxWidth Double/MAX_VALUE))
+                                                  percent-text (when (and (not binding) value)
+                                                                 (if uniform (format "%.1f%%" (* 100.0 (double value))) "*"))
+                                                  percent-label (doto (Label. (or percent-text ""))
+                                                                  (ui/add-style! "weight-percent-label"))
+                                                  content-row (doto (HBox. 5.0)
+                                                                (.setAlignment Pos/CENTER_LEFT)
+                                                                (.setMinWidth 0.0))
+                                                  holder (doto (StackPane.)
+                                                           (.setAlignment Pos/CENTER_LEFT)
+                                                           (.setMinWidth 0.0))]
+                                              (when locked (ui/add-style! lock-button "weight-lock-button-locked"))
+                                              (when (and percent-text (or (not uniform) (pos? (double value))))
+                                                (ui/add-style! percent-label "weight-percent-active"))
+                                              (HBox/setHgrow name-label Priority/ALWAYS)
+                                              (.addAll (.getChildren content-row) ^java.util.Collection [swatch lock-button name-label percent-label])
+                                              (.bind (.prefWidthProperty bar) (.multiply (.widthProperty holder) (double ratio)))
+                                              (.bind (.maxWidthProperty bar) (.prefWidthProperty bar))
+                                              (.setMinHeight bar 20.0) (.setPrefHeight bar 20.0)
+                                              (.addAll (.getChildren holder) ^java.util.Collection [bar content-row])
+                                              holder))))))))
     (doseq [^Button button [automatic smooth prune remove]]
       (.setDisable button (not (and editable weighted (not binding)))))
     (.setVisible remove (or (boolean binding) (pos? (count selected-bound))))
     (.setManaged remove (or (boolean binding) (pos? (count selected-bound))))
     (.setDisable remove (or (not weighted) (and (not binding) (not editable))))
     (VBox/setVgrow bones Priority/ALWAYS)
+    (VBox/setVgrow bones-block Priority/ALWAYS)
     (.setMinWidth bones 0.0)
-    (doseq [^Button control [automatic smooth prune remove update weld]]
-      (.setStyle control "-fx-min-width: 0; -fx-padding: 3 6;"))
-    (doseq [[^Button control glyph] [[copy "▤"] [paste "▣"] [swap "⇄"]]]
-      (.setTooltip control (Tooltip. (.getText control)))
-      (.setStyle control "-fx-min-width: 24; -fx-pref-width: 24; -fx-max-width: 24; -fx-padding: 3;")
-      (.setText control "")
-      (.setGraphic control
-                   (doto (SVGPath.)
-                     (.setContent (case glyph
-                                    "▤" "M3,1 L11,1 L11,11 L3,11 Z M1,4 L1,13 L9,13 M5,4 L9,4 M5,6 L9,6 M5,8 L9,8"
-                                    "▣" "M4,3 L2,3 L2,13 L12,13 L12,3 L10,3 M4,1 L10,1 L10,5 L4,5 Z M5,8 L9,8 M5,10 L9,10"
-                                    "M1,4 L12,4 L9,1 M12,10 L1,10 L4,13"))
-                     (.setFill Color/TRANSPARENT) (.setStroke (Color/web "#dedede")) (.setStrokeWidth 1.2)))
-      (.setMinWidth control 24.0) (.setPrefWidth control 24.0) (.setMaxWidth control 24.0))
     (.setDisable copy (not weighted))
     (.setDisable paste (not (and editable weighted (coll/not-empty (:weight-clipboard state)))))
     (.setDisable swap (not (and editable (= 2 (count active-bones)))))
+    (.addAll (.getChildren bones-header) ^java.util.Collection
+             [(properties/icon :bone) bones-title bones-count (properties/icon-group [copy paste swap])])
+    (.addAll (.getChildren bones-footer) ^java.util.Collection
+             (if binding
+               [(doto ^Button (properties/icon-action! (button context "finish-binding" "finish-binding" #(finish-binding! context)) :confirm)
+                  (ui/add-style! "inspector-action-primary")
+                  (.setMaxWidth Double/MAX_VALUE)
+                  (HBox/setHgrow Priority/ALWAYS))
+                (doto ^Button (properties/icon-action! (button context "cancel-binding" "cancel" #(swap! (:state context) dissoc :binding)) :cancel)
+                  (.setMaxWidth Double/MAX_VALUE)
+                  (HBox/setHgrow Priority/ALWAYS))]
+               [(doto ^Button (properties/icon-action! (button context "bind-mesh" "bind-mesh" #(start-binding! context)) :bind-mesh)
+                  (.setVisible (zero? (count picked))) (.setManaged (zero? (count picked)))
+                  (.setMaxWidth Double/MAX_VALUE) (HBox/setHgrow Priority/ALWAYS)
+                  (.setDisable (not= "setup" (:mode state))))
+                (doto ^Button bind-selected (.setMaxWidth Double/MAX_VALUE) (HBox/setHgrow Priority/ALWAYS))
+                (doto ^Button remove (.setMaxWidth Double/MAX_VALUE) (HBox/setHgrow Priority/ALWAYS))]))
+    (.addAll (.getChildren bones-block) ^java.util.Collection [bones-header bones bones-footer])
     (into
-      [(label (if binding (tr context "binding-pick-help")
-                  (if slot (str (tr context "tool-weights") " · " (:id slot)) (tr context "binding-select-mesh"))))]
+      (cond-> [(if binding
+                 (doto (properties/entity-header :weights [(doto (label (tr context "binding-pick-help")) (.setWrapText true))])
+                   (ui/add-style! "weight-binding-banner"))
+                 (properties/entity-header :mesh
+                                           [(doto (label (if slot (:id slot) (tr context "binding-select-mesh")))
+                                              (.setMinWidth 0.0) (.setMaxWidth Double/MAX_VALUE))
+                                            display-toggles]))]
+        (and (= "animate" (:mode state)) (= "mesh" (:type attachment)))
+        (conj (doto ^Button (properties/icon-action!
+                              (button context "setup-rebind" "setup-rebind-short"
+                                      #(open-mesh-setup! context (:id slot) (:preview-attachment-key slot)
+                                                         (fn open-weights [context] (select-tool! context "weights"))))
+                              :rebind-setup)
+                (.setMaxWidth Double/MAX_VALUE)
+                (.setTooltip (Tooltip. (tr context "setup-rebind"))))))
       (concat
         (when (not binding)
-          [(row [(weight-setting context "weight-influences" "weight-influences" (double (:weight-influence-limit state 4)) 1.0 64.0
-                                 #(swap! (:state context) assoc :weight-influence-limit (long %))) prune])
-           (row [(label (tr context "weight-mode")) mode update])
-           (if (= "direct" (:brush-mode state "direct"))
-             (row [(label (tr context "weight-percent"))
-                   (doto (number-field "direct-weight-percent" (* 100.0 average) assign!) (.setStyle "-fx-min-width: 42; -fx-pref-width: 48; -fx-max-width: 52;") (.setPrefWidth 48.0) (.setMinWidth 42.0) (.setMaxWidth 52.0) (.setDisable (not (and editable weighted (pos? (count active-bones))))))
-                   (doto slider (.setDisable (not (and editable weighted (pos? (count active-bones))))))])
-             (column [(weight-setting context "brush-strength" "weight-strength" (* 100.0 (:brush-strength state 0.25)) 0.0 100.0
-                                      #(swap! (:state context) assoc :brush-strength (/ % 100.0)))
-                      (weight-setting context "brush-radius" "weight-size" (:brush-radius state 40.0) 1.0 500.0
-                                      #(swap! (:state context) assoc :brush-radius %))
-                      (weight-setting context "brush-feather" "weight-feather" (* 100.0 (:brush-feather state 0.5)) 0.0 100.0
-                                      #(swap! (:state context) assoc :brush-feather (/ % 100.0)))]))
-           (row [smooth automatic weld])
-           (row (mapv (fn [[key title default]]
-                        (doto (identify! (CheckBox. (tr context title)) title)
-                          (.setSelected (boolean (get state key default)))
-                          (.setOnAction (ui/event-handler event
-                                          (swap! (:state context) assoc key (.isSelected ^CheckBox (.getSource event)))))))
-                      [[:weight-pies "weight-pies" true] [:weight-overlay "weight-overlay" false] [:weight-selected-only "weight-selected-only" false]]))])
-        [(row [(doto (label (tr context "weight-bones-label")) (HBox/setHgrow Priority/ALWAYS) (.setMaxWidth Double/MAX_VALUE)) copy paste swap]) bones
-         (row (if binding
-                [(button context "finish-binding" "finish-binding" #(finish-binding! context))
-                 (button context "cancel-binding" "cancel" #(swap! (:state context) dissoc :binding))]
-                [(doto (button context "bind-mesh" "bind-mesh" #(start-binding! context))
-                   (.setVisible (zero? (count picked))) (.setManaged (zero? (count picked)))
-                   (.setDisable (not= "setup" (:mode state))))
-                 bind-selected remove]))]))))
+          [(properties/card-block
+             [(row [mode-label mode])
+              (if (= "direct" (:brush-mode state "direct"))
+                (row [percent-label direct-field
+                      (doto slider (.setDisable (not (and editable weighted (pos? (count active-bones))))))])
+                (column [(weight-setting context "brush-strength" "weight-strength" (* 100.0 (:brush-strength state 0.25)) 0.0 100.0
+                                         #(swap! (:state context) assoc :brush-strength (/ % 100.0)))
+                         (weight-setting context "brush-radius" "weight-size" (:brush-radius state 40.0) 1.0 500.0
+                                         #(swap! (:state context) assoc :brush-radius %))
+                         (weight-setting context "brush-feather" "weight-feather" (* 100.0 (:brush-feather state 0.5)) 0.0 100.0
+                                         #(swap! (:state context) assoc :brush-feather (/ % 100.0)))]))
+              (weight-setting context "weight-influences" "weight-influences" (double (:weight-influence-limit state 4)) 1.0 64.0
+                              #(swap! (:state context) assoc :weight-influence-limit (long %)))])
+           (properties/action-grid [automatic smooth prune weld update])])
+        [bones-block]))))
 
 (defn- mesh-tools [context _doc slot field]
   (let [state @(:state context) attachment (:attachment slot)
         selection #(mesh-selection context attachment)
         locked (:locked-bones state #{})
-        run-edit (fn [f] (attempt! context #(edit-mesh! context f)))]
-    [(property-section context "edit-mesh" false
-                       [(choice "mesh-mode" ["modify" "create" "delete"] (:mesh-mode state "modify")
-                                #(swap! (:state context) assoc :mesh-mode % :tool "mesh"))
-                        (row [(button context "split-edge" "split-edge"
-                                      #(run-edit (fn [attachment _]
-                                                   (let [indices (vec (sort (:vertices @(:state context))))]
-                                                     (when-not (= 2 (count indices)) (throw (ex-info (tr context "select-edge") {})))
-                                                     (mesh/split-edge attachment indices 0.5)))))
-                              (button context "delete-vertices" "delete-vertices" #(delete-vertices! context))])
-                        (row [(button context "connect-edge" "connect-edge"
-                                      #(run-edit (fn [attachment _] (mesh/connect-vertices attachment (vec (sort (:vertices @(:state context))))))))
-                              (button context "disconnect-edge" "disconnect-edge"
-                                      #(run-edit (fn [attachment _] (mesh/disconnect-vertices attachment (vec (sort (:vertices @(:state context))))))))])
+        run-edit (fn [f] (attempt! context #(edit-mesh! context f)))
+        mode-bar (doto (HBox. 2.0)
+                   (.setAlignment Pos/CENTER_LEFT)
+                   (ui/add-style! "inspector-segmented"))]
+    (.addAll (.getChildren mode-bar) ^java.util.Collection
+             (mapv (fn mesh-mode-button [[mode icon-kind]]
+                     (doto ^ToggleButton (properties/icon-action!
+                                           (doto (identify! (ToggleButton. (tr context (str "mesh-mode-" mode))) (str "mesh-mode-" mode))
+                                             (.setSelected (and (= "mesh" (:tool state)) (= mode (:mesh-mode state "modify"))))
+                                             (.setMaxWidth Double/MAX_VALUE)
+                                             (.setOnAction (ui/event-handler _
+                                                             (swap! (:state context) assoc :mesh-mode mode :tool "mesh" :mesh-edge nil :inspector-token nil))))
+                                           icon-kind)
+                       (HBox/setHgrow Priority/ALWAYS)))
+                   [["modify" :mesh-modify] ["create" :mesh-create] ["delete" :mesh-delete]]))
+    [(property-section context "edit-mesh" (= "mesh" (:tool state))
+                       [mode-bar
+                        (doto (label (tr context "mesh-edit-help")) (.setWrapText true) (ui/add-style! "inspector-muted-label"))
+                        (properties/action-grid
+                          [(properties/icon-button!
+                             (button context "split-edge" "split-edge"
+                                     #(run-edit (fn [attachment _]
+                                                  (let [indices (vec (sort (:vertices @(:state context))))]
+                                                    (when-not (= 2 (count indices)) (throw (ex-info (tr context "select-edge") {})))
+                                                    (mesh/split-edge attachment indices 0.5)))))
+                             :split-edge)
+                           (doto ^Button (properties/icon-button!
+                                           (button context "delete-vertices" "delete-vertices" #(delete-vertices! context))
+                                           :delete)
+                             (ui/add-style! "inspector-icon-danger"))
+                           (properties/icon-button!
+                             (button context "connect-edge" "connect-edge"
+                                     #(run-edit (fn [attachment _] (mesh/connect-vertices attachment (vec (sort (:vertices @(:state context))))))))
+                             :connect-edge)
+                           (properties/icon-button!
+                             (button context "disconnect-edge" "disconnect-edge"
+                                     #(run-edit (fn [attachment _] (mesh/disconnect-vertices attachment (vec (sort (:vertices @(:state context))))))))
+                             :disconnect-edge)])
                         (field "generate-iterations" "generate-iterations" (:generate-iterations state 1)
                                #(swap! (:state context) assoc :generate-iterations (max 1 (min 8 (int %)))))
-                        (row [(button context "generate-mesh" "generate-mesh" #(rebuild-mesh! context :generate))
-                              (button context "reset-mesh" "reset-mesh" #(rebuild-mesh! context :reset))])])
+                        (properties/action-grid
+                          [(properties/icon-button!
+                             (button context "generate-mesh" "generate-mesh" #(rebuild-mesh! context :generate))
+                             :generate-mesh)
+                           (properties/icon-button!
+                             (button context "reset-mesh" "reset-mesh" #(rebuild-mesh! context :reset))
+                             :reset-mesh)])])
      (property-section context "trace-mesh" false
-                       [(button context "trace-mesh" "trace-title" #(trace-mesh! context))
-                        (doto (label (tr context "smart-mesh-help")) (.setWrapText true))])
+                       [(doto ^Button (properties/icon-action!
+                                        (button context "trace-mesh" "trace-title" #(trace-mesh! context))
+                                        :smart-mesh)
+                          (.setMaxWidth Double/MAX_VALUE))
+                        (doto (label (tr context "smart-mesh-help")) (.setWrapText true) (ui/add-style! "inspector-muted-label"))])
      (property-section context "mirror-weights" false
-                       [(row [(choice "mirror-axis" ["x" "y"] (:mirror-axis state "x") #(swap! (:state context) assoc :mirror-axis %))
-                              (number-field "mirror-origin" (:mirror-origin state 0.0) #(swap! (:state context) assoc :mirror-origin %))])
-                        (label (tr context "mirror-bones"))
-                        (text-field "mirror-bones" (:mirror-bones state "") #(swap! (:state context) assoc :mirror-bones %))
-                        (button context "mirror-weights" "mirror-weights"
-                                #(run-edit (fn [attachment binding]
-                                             (let [state @(:state context)
-                                                   pairs (into [] (comp (map string/trim) (remove string/blank?)
-                                                                        (map (fn [pair]
-                                                                               (let [ids (mapv string/trim (string/split pair #":"))]
-                                                                                 (when-not (= 2 (count ids)) (throw (ex-info (tr context "mirror-pair-error") {})))
-                                                                                 ids)))) (string/split (:mirror-bones state "") #","))
-                                                   mapping (into {} (mapcat (fn [[a b]] [[a b] [b a]])) pairs)]
-                                               (mesh/mirror-weights attachment (selection) (keyword (:mirror-axis state "x")) (:mirror-origin state 0.0)
-                                                                    mapping (assoc binding :locked-bones locked))))))])]))
+                       [(properties/field-row ""
+                                              [(choice "mirror-axis" ["x" "y"] (:mirror-axis state "x") #(swap! (:state context) assoc :mirror-axis %))
+                                               (number-field "mirror-origin" (:mirror-origin state 0.0) #(swap! (:state context) assoc :mirror-origin %))])
+                        (properties/field-row (tr context "mirror-bones")
+                                              [(text-field "mirror-bones" (:mirror-bones state "") #(swap! (:state context) assoc :mirror-bones %))])
+                        (doto ^Button (properties/icon-action!
+                                        (button context "mirror-weights" "mirror-weights"
+                                                #(run-edit (fn [attachment binding]
+                                                             (let [state @(:state context)
+                                                                   pairs (into [] (comp (map string/trim) (remove string/blank?)
+                                                                                        (map (fn [pair]
+                                                                                               (let [ids (mapv string/trim (string/split pair #":"))]
+                                                                                                 (when-not (= 2 (count ids)) (throw (ex-info (tr context "mirror-pair-error") {})))
+                                                                                                 ids)))) (string/split (:mirror-bones state "") #","))
+                                                                   mapping (into {} (mapcat (fn [[a b]] [[a b] [b a]])) pairs)]
+                                                               (mesh/mirror-weights attachment (selection) (keyword (:mirror-axis state "x")) (:mirror-origin state 0.0)
+                                                                                    mapping (assoc binding :locked-bones locked))))))
+                                        :mirror)
+                          (.setMaxWidth Double/MAX_VALUE))])]))
 
 (defn- path-inspector [context doc slot field]
   (let [attachment (:attachment slot)
         state @(:state context)
         points (partitionv 2 (attachment-points context doc slot (:transforms (evaluated-pose context doc))))
         index (min (dec (count points)) (:vertex state))
-        update-attachment (fn [changes] (setup-change! context #(data/update-slot % (:id slot) {:attachment (merge attachment changes)})))]
-    (into [(label (tr context (if (= "path" (:type attachment)) "path-attachment" "vertices")))
-           (text-field "slot-name" (or (second (:selected-attachment @(:state context))) (:id slot)) #(rename-entity! context :slot (:id slot) % data/update-slot))
-           (choice "slot-bone" (mapv :id (:bones doc)) (:bone slot)
-                   #(setup-change! context (fn [d] (data/update-slot d (:id slot) {:bone %}))))
-           (doto (identify! (CheckBox. (tr context "closed-path")) "path-closed")
-             (.setVisible (= "path" (:type attachment)))
-             (.setManaged (= "path" (:type attachment)))
-             (.setSelected (boolean (:closed attachment)))
-             (.setDisable (= "animate" (:mode state)))
-             (.setOnAction (ui/event-handler event (update-attachment {:closed (.isSelected ^CheckBox (.getSource event))}))))
-           (doto (identify! (CheckBox. (tr context "constant-speed")) "path-constant-speed")
-             (.setVisible (= "path" (:type attachment)))
-             (.setManaged (= "path" (:type attachment)))
-             (.setSelected (boolean (:constant-speed attachment)))
-             (.setDisable (= "animate" (:mode state)))
-             (.setOnAction (ui/event-handler event (update-attachment {:constant-speed (.isSelected ^CheckBox (.getSource event))}))))
-           (field "vertex-index" "vertex" index #(swap! (:state context) assoc :vertex (max 0 (min (dec (count points)) (long %))) :vertices #{(max 0 (min (dec (count points)) (long %)))} :inspector-token nil))
-           (button context "edit-path" (if (= "path" (:type attachment)) "edit-path" "edit-vertices") #(swap! (:state context) assoc :tool "path"))]
-          (mapv (fn [[axis property]]
-                  (field (str "path-point-" property) property (get (nth points index) axis)
-                         #(pose-change! context (fn [d]
-                                                  (let [slot (selected-slot context d)
-                                                        current (nth (partitionv 2 (attachment-points context d slot (:transforms (evaluated-pose context d)))) index)]
-                                                    (drag-vertices context d #{index} current (assoc current axis %)))))))
-                [[0 "x"] [1 "y"]]))))
+        update-attachment (fn [changes] (setup-change! context #(data/update-slot % (:id slot) {:attachment (merge attachment changes)})))
+        icon-kind (case (:type attachment) "path" :path "clipping" :clipping :boundingbox)
+        point-number (fn path-axis-number [axis property]
+                       (number-field (str "path-point-" property) (get (nth points index) axis)
+                                     #(pose-change! context (fn [d]
+                                                              (let [slot (selected-slot context d)
+                                                                    current (nth (partitionv 2 (attachment-points context d slot (:transforms (evaluated-pose context d)))) index)]
+                                                                (drag-vertices context d #{index} current (assoc current axis %)))))))]
+    [(properties/entity-header icon-kind
+                               [(text-field "slot-name" (or (second (:selected-attachment @(:state context))) (:id slot))
+                                            #(rename-entity! context :slot (:id slot) % data/update-slot))])
+     (properties/field-row (tr context "bone")
+                           [(choice "slot-bone" (mapv :id (:bones doc)) (:bone slot)
+                                    #(setup-change! context (fn [d] (data/update-slot d (:id slot) {:bone %}))))])
+     (doto (identify! (CheckBox. (tr context "closed-path")) "path-closed")
+       (.setVisible (= "path" (:type attachment)))
+       (.setManaged (= "path" (:type attachment)))
+       (.setSelected (boolean (:closed attachment)))
+       (.setDisable (= "animate" (:mode state)))
+       (.setOnAction (ui/event-handler event (update-attachment {:closed (.isSelected ^CheckBox (.getSource event))}))))
+     (doto (identify! (CheckBox. (tr context "constant-speed")) "path-constant-speed")
+       (.setVisible (= "path" (:type attachment)))
+       (.setManaged (= "path" (:type attachment)))
+       (.setSelected (boolean (:constant-speed attachment)))
+       (.setDisable (= "animate" (:mode state)))
+       (.setOnAction (ui/event-handler event (update-attachment {:constant-speed (.isSelected ^CheckBox (.getSource event))}))))
+     (field "vertex-index" "vertex" index #(swap! (:state context) assoc :vertex (max 0 (min (dec (count points)) (long %))) :vertices #{(max 0 (min (dec (count points)) (long %)))} :inspector-token nil))
+     (properties/field-row (tr context "position")
+                           [(properties/axis-fields [["X" (point-number 0 "x")] ["Y" (point-number 1 "y")]])])
+     (doto ^Button (properties/icon-action!
+                     (button context "edit-path" (if (= "path" (:type attachment)) "edit-path" "edit-vertices") #(swap! (:state context) assoc :tool "path"))
+                     :path-shape)
+       (.setMaxWidth Double/MAX_VALUE))]))
 
 (defn- event-inspector [context doc field]
   (let [{:keys [selected time]} @(:state context)
@@ -1915,49 +2172,57 @@
         fields (fn event-fields [prefix values update-values]
                  [(field (str prefix "int") "event-int" (:int values 0) #(update-values {:int (long %)}))
                   (field (str prefix "float") "event-float" (:float values 0.0) #(update-values {:float %}))
-                  (label (tr context "event-string"))
-                  (text-field (str prefix "string") (:string values "") #(update-values {:string %}))
+                  (properties/field-row (tr context "event-string")
+                                        [(text-field (str prefix "string") (:string values "") #(update-values {:string %}))])
                   (field (str prefix "volume") "audio-volume" (:volume values 1.0) #(update-values {:volume (max 0.0 %)}))
                   (field (str prefix "balance") "audio-balance" (:balance values 0.0) #(update-values {:balance (max -1.0 (min 1.0 %))}))])]
-    (into [(label (tr context "events"))
-           (text-field "event-name" selected
-                       (fn rename-event [name]
-                         (when (change! context #(events/update-definition % selected {:name name}))
-                           (set-selection! context :event name))))
-           (label (tr context "event-defaults"))]
+    (into [(properties/entity-header :event
+                                     [(text-field "event-name" selected
+                                                  (fn rename-event [name]
+                                                    (when (change! context #(events/update-definition % selected {:name name}))
+                                                      (set-selection! context :event name))))
+                                      (properties/key-button!
+                                        (button context "event-key" "event-key"
+                                                (fn insert-event-key []
+                                                  (change! context
+                                                           (fn [doc]
+                                                             (let [doc (ensure-animation doc)]
+                                                               (events/set-keyframe doc (:id (animation context doc))
+                                                                                    {:name selected :time (:time @(:state context))}))))))
+                                        (boolean frame) nil)])
+           (doto (label (tr context "event-defaults")) (ui/add-style! "inspector-field-label"))]
           (into (fields "event-default-" definition update-default)
-                (into [(button context "event-key" "event-key"
-                               (fn insert-event-key []
-                                 (change! context
-                                          (fn [doc]
-                                            (let [doc (ensure-animation doc)]
-                                              (events/set-keyframe doc (:id (animation context doc))
-                                                                   {:name selected :time (:time @(:state context))}))))))]
-                      (cond-> [(label (tr context "audio-file"))
-                               (text-field "event-audio" (:audio definition "") #(update-default {:audio %}))
-                               (row [(button context "import-audio" "import-audio"
-                                             (fn import-event-audio []
-                                               (when-let [file (dialogs/make-file-dialog (tr context "import-audio") [["Audio" "*.wav" "*.mp3" "*.ogg" "*.aiff" "*.m4a"]]
-                                                                                         (io/file (:project-root context) "event.wav") (.getWindow (.getScene ^Node (:root context))))]
-                                                 (background-io! context #(audio/import-file! (:project-root context) file)
-                                                                 (fn audio-imported [path] (update-default {:audio path}) (workspace/resource-sync! (:workspace context)))))))
-                                     (button context "preview-audio" "preview-audio" #((:play! (:audio context)) doc (merge definition frame)))])]
-                        frame
-                        (into (into [(label (str (tr context "event-key-values") " · " (format "%.3f s" (double time))))]
-                                    (fields "event-key-" (merge definition frame) update-key)))))))))
+                (cond-> [(properties/field-row (tr context "audio-file")
+                                               [(text-field "event-audio" (:audio definition "") #(update-default {:audio %}))
+                                                (properties/icon-group
+                                                  [(properties/icon-button!
+                                                     (button context "import-audio" "import-audio"
+                                                             (fn import-event-audio []
+                                                               (when-let [file (dialogs/make-file-dialog (tr context "import-audio") [["Audio" "*.wav" "*.mp3" "*.ogg" "*.aiff" "*.m4a"]]
+                                                                                                         (io/file (:project-root context) "event.wav") (.getWindow (.getScene ^Node (:root context))))]
+                                                                 (background-io! context #(audio/import-file! (:project-root context) file)
+                                                                                 (fn audio-imported [path] (update-default {:audio path}) (workspace/resource-sync! (:workspace context)))))))
+                                                     :import-audio)
+                                                   (properties/icon-button!
+                                                     (button context "preview-audio" "preview-audio" #((:play! (:audio context)) doc (merge definition frame)))
+                                                     :play-audio)])])]
+                  frame
+                  (into (into [(doto (label (str (tr context "event-key-values") " · " (format "%.3f s" (double time))))
+                                 (ui/add-style! "inspector-field-label"))]
+                              (fields "event-key-" (merge definition frame) update-key))))))))
 
 (declare delete-selection! add-ik! add-path!)
 
-(defn- rig-selection-button [context id text kind target]
-  (doto (identify! (Button. text) id)
-    (.setMaxWidth Double/MAX_VALUE)
-    (.setWrapText true)
-    (.setTooltip (Tooltip. text))
-    (.setMinHeight 28.0)
-    (.setFocusTraversable false)
-    (.setOnAction (ui/event-handler _
-                    (set-selection! context kind target)
-                    (when (= kind :bone) (select-tool! context "move"))))))
+(defn- rig-selection-button [context id text kind target icon-kind]
+  (doto ^Button (properties/icon-action!
+                  (doto (identify! (Button. text) id)
+                    (.setMaxWidth Double/MAX_VALUE)
+                    (.setTooltip (Tooltip. text))
+                    (.setOnAction (ui/event-handler _
+                                    (set-selection! context kind target)
+                                    (when (= kind :bone) (select-tool! context "move")))))
+                  icon-kind)
+    (.setWrapText true)))
 
 (defn- update-ik-pose! [context selected changes]
   (pose-change! context
@@ -2021,12 +2286,12 @@
                     summary (doto (label (str (count bones) " " (tr context "rig-bone-count") " · "
                                               (count controls) " " (tr context "rig-control-count")))
                               (.setTooltip (Tooltip. (coll/join-to-string ", " bones))))]
-                (cond-> [(label (tr context "rig-control-picker")) grid summary]
+                (cond-> [(doto (label (tr context "rig-control-picker")) (ui/add-style! "inspector-field-label")) grid summary]
                   (not configured)
                   (conj (rig-selection-button context (str "rig-configure-" (name kind) "-" id)
-                                              (tr context (if (= kind :ik) "rig-ik-settings" "rig-path-settings")) kind id))
+                                              (tr context (if (= kind :ik) "rig-ik-settings" "rig-path-settings")) kind id :settings))
                   (and target (not= target (:selected @(:state context))))
-                  (conj (rig-selection-button context (str "rig-shape-" id) (tr context "rig-path-shape") :slot target))
+                  (conj (rig-selection-button context (str "rig-shape-" id) (tr context "rig-path-shape") :slot target :path-shape))
                   (or configured (= kind :ik))
                   (conj (constraint-length-controls context doc kind id (str "rig-" (name kind) "-" id)))))))))
 
@@ -2039,13 +2304,13 @@
                (str (tr context "rig-control-index") " " (inc (.indexOf ^java.util.List (:controls controller) (:id bone))))
                (tr context (if (pos? (count links)) "rig-driven-role" "rig-fk-role")))]
     (property-section context "property-rig-control" true
-                      (into [(doto (identify! (label role) "rig-role") (.setWrapText true))]
+                      (into [(doto (identify! (label role) "rig-role") (.setWrapText true) (ui/add-style! "inspector-muted-label"))]
                             (if (pos? (count links))
                               (rig-navigation context doc links)
-                              [(doto (button context "rig-create-ik" "rig-create-ik" #(add-ik! context))
-                                 (.setMaxWidth Double/MAX_VALUE) (.setWrapText true) (.setDisable animated))
-                               (doto (button context "rig-create-path" "rig-create-path" #(add-path! context))
-                                 (.setMaxWidth Double/MAX_VALUE) (.setWrapText true) (.setDisable animated))])))))
+                              [(row [(doto ^Button (properties/icon-action! (button context "rig-create-ik" "rig-create-ik" #(add-ik! context)) :ik-add)
+                                       (.setMaxWidth Double/MAX_VALUE) (HBox/setHgrow Priority/ALWAYS) (.setDisable animated))
+                                     (doto ^Button (properties/icon-action! (button context "rig-create-path" "rig-create-path" #(add-path! context)) :path-add)
+                                       (.setMaxWidth Double/MAX_VALUE) (HBox/setHgrow Priority/ALWAYS) (.setDisable animated))])])))))
 
 (defn- restore-image-button [context doc slot]
   (doto (button context "restore-image" "restore-image"
@@ -2075,26 +2340,29 @@
             constraint (entity (data/sample-physics doc (when animated (:id (animation context doc))) (:time state)) selected)
             update-constraint (fn [changes] (setup-change! context #(data/update-physics % selected changes)))
             channel-id (if (= "global" (:physics-scope state)) "" selected)]
-        (into [(label (tr context "physics-constraint"))
-               (doto (text-field "physics-name" selected #(rename-entity! context :physics selected % data/update-physics))
-                 (.setDisable (= "animate" (:mode @(:state context)))))
+        (into [(properties/entity-header :physics
+                                         [(doto (text-field "physics-name" selected #(rename-entity! context :physics selected % data/update-physics))
+                                            (.setDisable animated))])
                (property-section context "property-constraint-setup" false
-                                 [(label (tr context "bone"))
-                                  (choice "physics-bone" (mapv :id (:bones doc)) (:bone constraint) #(update-constraint {:bone %}))
+                                 [(properties/field-row (tr context "bone")
+                                                        [(choice "physics-bone" (mapv :id (:bones doc)) (:bone constraint) #(update-constraint {:bone %}))])
                                   (field "physics-order" "constraint-order" (:order constraint) #(update-constraint {:order (long %)}))])
                (property-section context "property-physics-animation" true
-                                 [(label (tr context "physics-scope"))
-                                  (choice "physics-scope" ["constraint" "global"] (:physics-scope state "constraint")
-                                          #(swap! (:state context) assoc :physics-scope % :selected-key nil :selected-keys #{} :inspector-token nil))
-                                  (button context "physics-reset-key" "physics-reset-key"
-                                          #(change! context (fn [d] (let [d (if (pos? (count (:animations d))) d (data/add-animation d {:id "default" :duration 1.0 :tracks []}))]
-                                                                      (data/set-physics-reset-keyframe d (:id (animation context d)) channel-id (:time @(:state context)))))))])]
+                                 [(properties/field-row (tr context "physics-scope")
+                                                        [(choice "physics-scope" ["constraint" "global"] (:physics-scope state "constraint")
+                                                                 #(swap! (:state context) assoc :physics-scope % :selected-key nil :selected-keys #{} :inspector-token nil))])
+                                  (doto ^Button (properties/icon-action!
+                                                  (button context "physics-reset-key" "physics-reset-key"
+                                                          #(change! context (fn [d] (let [d (if (pos? (count (:animations d))) d (data/add-animation d {:id "default" :duration 1.0 :tracks []}))]
+                                                                                      (data/set-physics-reset-keyframe d (:id (animation context d)) channel-id (:time @(:state context)))))))
+                                                  :reset-physics)
+                                    (.setMaxWidth Double/MAX_VALUE))])]
               (into [(property-section context "property-physics-solver" false
                                        (mapv (fn [property]
                                                (doto (field (str "physics-" property) property (get constraint (keyword property))
                                                             #(update-constraint {(keyword property) %}))
                                                  (.setDisable animated)))
-                                             ["x" "y" "rotate" "scale-x" "shear-x" "limit" "fps"]))]
+                                             ["x" "y" "rotate" "scale-x" "scale-y" "shear-x" "shear-y" "limit" "fps"]))]
                     (mapv (fn [property]
                             (column [(field (str "physics-" property) property (get constraint (keyword property))
                                             #(pose-change! context (fn [d]
@@ -2117,54 +2385,73 @@
             transform-field (fn transform-field [property]
                               (doto (number-field (str "bone-" property) (get sampled (keyword property) 0.0)
                                                   #(pose-change! context (fn [d] (change-displayed-value (assoc context :state (atom (assoc @(:state context) :coordinate-space "parent"))) d bone property %))))
-                                (HBox/setHgrow Priority/ALWAYS)))]
-        (into [(row [(label (tr context "bone"))
-                     (doto (button context "bone-delete" "delete" #(delete-selection! context))
-                       (.setDisable animated))])
-               (let [name-field (doto (text-field "bone-name" (:id bone)
-                                                  #(rename-entity! context :bone selected % data/update-bone))
-                                  (.setDisable animated))]
-                 (if (coll/any? #(or (coll/any? #{selected} (:controls %)) (coll/any? #{selected} (:bones %))) (rig-links context doc))
-                   (property-section context "rig-identity" false [name-field])
-                   name-field))
-               (bone-rig-inspector context doc bone)
-               (property-section context "property-transform" true
-                                 [(properties/field-row (tr context "position") [(properties/axis-fields [["X" (transform-field "x")] ["Y" (transform-field "y")]])])
-                                  (properties/field-row (tr context "rotation") [(transform-field "rotation")])
-                                  (properties/field-row (tr context "tool-scale") [(properties/axis-fields [["X" (transform-field "scale-x")] ["Y" (transform-field "scale-y")]])])
-                                  (property-section context "property-shear" false
-                                                    [(properties/field-row (tr context "property-shear") [(properties/axis-fields [["X" (transform-field "shear-x")] ["Y" (transform-field "shear-y")]])])])
-                                  (doto (row [(label (tr context "inherit"))
-                                              (choice "bone-inherit-animation" inherit/modes (get sampled :inherit "normal")
-                                                      (fn inherit-change [value]
-                                                        (pose-change! context #(slots/set-inherit-keyframe % (:id (animation context %)) selected (:time @(:state context)) value))))
-                                              (button context "bone-inherit-key" "key"
-                                                      (fn key-inherit []
-                                                        (animation-key-change! context
-                                                                               (fn [d] (slots/set-inherit-keyframe d (:id (animation context d)) selected (:time @(:state context))
-                                                                                                                   (:inherit (entity (data/sample-pose d (:id (animation context d)) (:time @(:state context))) selected) "normal"))))))])
-                                    (.setVisible animated)
-                                    (.setManaged animated))])]
-              (when-not animated
-                [(property-section context "property-bone-setup" false
-                                   [(label (tr context "parent"))
-                                    (choice "parent" (into ["—"] (comp (map :id) (remove #{selected})) (:bones doc))
-                                            (or (:parent bone) "—")
-                                            #(setup-change! context (fn [d] (data/update-bone d selected {:parent (when-not (= "—" %) %)}))))
-                                    (label (tr context "inherit"))
-                                    (choice "bone-inherit" ["normal" "onlyTranslation" "noRotationOrReflection" "noScale" "noScaleOrReflection"]
-                                            (get bone :inherit "normal")
-                                            #(setup-change! context (fn [d] (data/update-bone d selected {:inherit %}))))
-                                    (field "bone-length" "length" (:length bone)
-                                           #(setup-change! context (fn [d] (data/update-bone d selected {:length %}))))])])))
+                                (HBox/setHgrow Priority/ALWAYS)))
+            rig-member (coll/any? #(or (coll/any? #{selected} (:controls %)) (coll/any? #{selected} (:bones %))) (rig-links context doc))
+            name-field (doto (text-field "bone-name" (:id bone)
+                                         #(rename-entity! context :bone selected % data/update-bone))
+                         (.setDisable animated))
+            delete-button (doto ^Button (properties/icon-button!
+                                          (button context "bone-delete" "delete" #(delete-selection! context))
+                                          :delete)
+                            (ui/add-style! "inspector-icon-danger")
+                            (.setDisable animated))
+            inherit-recorded (and animated
+                                  (coll/any? (fn [track]
+                                               (and (= selected (:bone track)) (= "inherit" (:property track))
+                                                    (coll/any? #(< (abs (- (double (:time %)) (double (:time @(:state context))))) 1.0e-6) (:keys track))))
+                                             (:tracks (animation context (or (get-in @(:state context) [:pending-pose :baseline]) doc)))))]
+        (into (if rig-member
+                [(properties/entity-header :bone [(doto (label (:id bone)) (.setMinWidth 0.0) (.setMaxWidth Double/MAX_VALUE))
+                                                  (properties/icon-group [delete-button])])
+                 (property-section context "rig-identity" false [name-field])]
+                [(properties/entity-header :bone [name-field (properties/icon-group [delete-button])])])
+              (into [(bone-rig-inspector context doc bone)
+                     (property-section context "property-transform" true
+                                       [(properties/field-row (tr context "position") [(properties/axis-fields [["X" (transform-field "x")] ["Y" (transform-field "y")]])])
+                                        (properties/field-row (tr context "rotation") [(transform-field "rotation")])
+                                        (properties/field-row (tr context "tool-scale") [(properties/axis-fields [["X" (transform-field "scale-x")] ["Y" (transform-field "scale-y")]])])
+                                        (property-section context "property-shear" false
+                                                          [(properties/field-row (tr context "property-shear") [(properties/axis-fields [["X" (transform-field "shear-x")] ["Y" (transform-field "shear-y")]])])])
+                                        (doto (properties/field-row (tr context "inherit")
+                                                                    [(choice "bone-inherit-animation" inherit/modes (get sampled :inherit "normal")
+                                                                             (fn inherit-change [value]
+                                                                               (pose-change! context #(slots/set-inherit-keyframe % (:id (animation context %)) selected (:time @(:state context)) value))))
+                                                                     (properties/key-button!
+                                                                       (button context "bone-inherit-key" "key"
+                                                                               (fn key-inherit []
+                                                                                 (animation-key-change! context
+                                                                                                        (fn [d] (slots/set-inherit-keyframe d (:id (animation context d)) selected (:time @(:state context))
+                                                                                                                                            (:inherit (entity (data/sample-pose d (:id (animation context d)) (:time @(:state context))) selected) "normal"))))))
+                                                                       inherit-recorded nil)])
+                                          (.setVisible animated)
+                                          (.setManaged animated))])]
+                    (when-not animated
+                      [(property-section context "property-bone-setup" false
+                                         [(properties/field-row (tr context "parent")
+                                                                [(choice "parent" (into ["—"] (comp (map :id) (remove #{selected})) (:bones doc))
+                                                                         (or (:parent bone) "—")
+                                                                         #(setup-change! context (fn [d] (data/update-bone d selected {:parent (when-not (= "—" %) %)}))))])
+                                          (properties/field-row (tr context "inherit")
+                                                                [(choice "bone-inherit" ["normal" "onlyTranslation" "noRotationOrReflection" "noScale" "noScaleOrReflection"]
+                                                                         (get bone :inherit "normal")
+                                                                         #(setup-change! context (fn [d] (data/update-bone d selected {:inherit %}))))])
+                                          (field "bone-length" "length" (:length bone)
+                                                 #(setup-change! context (fn [d] (data/update-bone d selected {:length %}))))])]))))
       :slot
-      (if-not (editable-preview-attachment context doc)
-        (cond-> [(doto (label (tr context "preview-attachment-readonly")) (.setWrapText true))]
+      (cond
+        (nil? (:attachment (selected-slot context doc)))
+        [(label (tr context "hidden-attachment"))]
+
+        (not (editable-preview-attachment context doc))
+        (cond-> [(doto (label (tr context "preview-attachment-readonly")) (.setWrapText true) (ui/add-style! "inspector-muted-label"))]
           (= "linkedmesh" (get-in (selected-slot context doc) [:attachment :type]))
-          (conj (restore-image-button context doc (selected-slot context doc))))
+          (conj (doto ^Button (properties/icon-action! (restore-image-button context doc (selected-slot context doc)) :restore-image)
+                  (.setMaxWidth Double/MAX_VALUE))))
+
+        :else
         (if (#{"path" "boundingbox" "clipping"} (get-in (selected-slot context doc) [:attachment :type]))
           (if-let [rig (coll/first-where #(= selected (:target %)) (rig-ui/groups doc))]
-            [(doto (label (tr context "rig-path-shape-help")) (.setWrapText true))
+            [(doto (label (tr context "rig-path-shape-help")) (.setWrapText true) (ui/add-style! "inspector-muted-label"))
              (property-section context "property-rig-control" true
                                (rig-navigation context doc (filterv #(= (:id rig) (:id %)) (rig-links context doc))))
              (property-section context "rig-advanced-path" false
@@ -2173,17 +2460,20 @@
           (let [slot (selected-slot context doc)
                 attachment (:attachment slot)
                 mesh (contains? #{"mesh" "linkedmesh"} (:type attachment))
+                header-icon (case (:type attachment) "mesh" :mesh "linkedmesh" :linkedmesh :region)
                 update-attachment (fn update-attachment [changes]
                                     (setup-change! context #(data/update-slot % selected {:attachment (merge attachment changes)})))
                 number (fn attachment-number [property]
-                         (number-field (str "attachment-" property) (get attachment (keyword property))
+                         (number-field (str "attachment-" property)
+                                       (get attachment (keyword property) (if (#{"scale-x" "scale-y"} property) 1.0 0.0))
                                        #(attempt! context (fn edit-attachment-number [] (update-attachment {(keyword property) %})))))
                 pair (fn attachment-pair [title fields]
                        (properties/field-row (tr context title)
                                              [(properties/axis-fields (mapv (fn [[axis property]] [axis (number property)]) fields))]))
                 vertex-count (quot (count (:uvs attachment)) 2)]
-            (into [(properties/field-row (tr context "attachment")
-                                         [(text-field "slot-name" (or (second (:selected-attachment @(:state context))) (:id slot)) #(rename-entity! context :slot selected % data/update-slot))])
+            (into [(properties/entity-header header-icon
+                                             [(text-field "slot-name" (or (second (:selected-attachment @(:state context))) (:id slot))
+                                                          #(rename-entity! context :slot selected % data/update-slot))])
                    (properties/field-row (tr context "bone")
                                          [(choice "slot-bone" (mapv :id (:bones doc)) (:bone slot)
                                                   #(setup-change! context (fn [d] (data/update-slot d selected {:bone %}))))])
@@ -2197,43 +2487,56 @@
                                                       (pair "size" [[(tr context "axis-width") "width"] [(tr context "axis-height") "height"]])])])
                                 [(property-section context "property-mesh-tools" true
                                                    [(properties/action-grid
-                                                      [(doto (button context "smart-mesh" "smart-mesh" #(trace-mesh! context))
-                                                         (.setTooltip (Tooltip. (tr context "smart-mesh-help")))
+                                                      [(doto ^Button (properties/icon-button!
+                                                                       (button context "edit-topology" "edit-mesh" #(open-topology! context))
+                                                                       :edit-mesh)
+                                                         (.setDisable (not mesh)))
+                                                       (doto ^Button (properties/icon-button!
+                                                                       (doto (button context "smart-mesh" "smart-mesh" #(trace-mesh! context))
+                                                                         (.setTooltip (Tooltip. (str (tr context "smart-mesh") " — " (tr context "smart-mesh-help")))))
+                                                                       :smart-mesh)
                                                          (.setDisable (not (contains? #{"region" "mesh"} (:type attachment)))))
-                                                       (doto (button context "auto-rig" "auto-rig" #(auto-rig! context))
+                                                       (doto ^Button (properties/icon-button!
+                                                                       (button context "auto-rig" "auto-rig" #(auto-rig! context))
+                                                                       :auto-rig)
                                                          (.setDisable (not (contains? #{"region" "mesh"} (:type attachment)))))
                                                        (if mesh
-                                                         (restore-image-button context doc slot)
-                                                         (button context "make-mesh" "make-mesh"
-                                                                 #(do (update-attachment (geometry/region-to-mesh attachment 3 3))
-                                                                      (swap! (:state context) assoc :tool "mesh" :vertex 0 :vertices #{} :inspector-token nil))))
-                                                       (doto (button context "open-weights" "weights"
-                                                                     #(do (select-tool! context "weights") (swap! (:state context) assoc :rigging-panel :weights :inspector-token nil)))
+                                                         (properties/icon-button! (restore-image-button context doc slot) :restore-image)
+                                                         (properties/icon-button!
+                                                           (button context "make-mesh" "make-mesh"
+                                                                   #(do (update-attachment (geometry/region-to-mesh attachment 3 3))
+                                                                        (swap! (:state context) assoc :tool "mesh" :vertex 0 :vertices #{} :inspector-token nil)))
+                                                           :make-mesh))
+                                                       (doto ^Button (properties/icon-button!
+                                                                       (button context "open-weights" "weights"
+                                                                               #(do (select-tool! context "weights") (swap! (:state context) assoc :rigging-panel :weights :inspector-token nil)))
+                                                                       :weights)
                                                          (.setDisable (not mesh)))])])]
                                 (when (= "mesh" (:type attachment))
                                   [(property-section context "property-mesh-selection" false
-                                                     (into [(label (str (tr context "vertices") ": " vertex-count))
+                                                     (into [(doto (label (str (tr context "vertices") ": " vertex-count)) (ui/add-style! "inspector-field-label"))
                                                             (field "vertex-index" "vertex" vertex #(let [index (max 0 (min (dec vertex-count) (long %)))]
                                                                                                      (swap! (:state context) assoc :vertex index :vertices #{index} :inspector-token nil)))
-                                                            (label (tr context "mesh-help"))]
+                                                            (doto (label (tr context "mesh-help")) (.setWrapText true) (ui/add-style! "inspector-muted-label"))]
                                                            (mesh-tools context doc slot field)))])] [] cat)))))
       :path
       (let [constraint (entity (data/sample-paths doc (when (= "animate" (:mode @(:state context))) (:id (animation context doc))) (:time @(:state context))) selected)
             update-constraint (fn [changes] (setup-change! context #(data/update-path % selected changes)))]
         (into [(property-section context "property-rig-control" true
                                  (rig-navigation context doc (filterv #(and (= :path (:kind %)) (= selected (:id %))) (rig-links context doc))))
-               (doto (label (tr context "rig-path-follow-help")) (.setWrapText true))
+               (doto (label (tr context "rig-path-follow-help")) (.setWrapText true) (ui/add-style! "inspector-muted-label"))
                (property-section context "property-constraint-setup" false
-                                 [(doto (text-field "path-name" selected #(rename-entity! context :path selected % data/update-path))
-                                    (.setDisable (= "animate" (:mode @(:state context)))))
-                                  (label (tr context "target-slot"))
-                                  (choice "path-target" (into [] (comp (filter #(= "path" (get-in % [:attachment :type]))) (map :id)) (:slots doc)) (:target constraint) #(update-constraint {:target %}))
-                                  (label (tr context "constrained-bones"))
-                                  (text-field "path-bones" (coll/join-to-string ", " (:bones constraint)) #(update-constraint {:bones (into [] (comp (map string/trim) (remove string/blank?)) (string/split % #","))}))
+                                 [(properties/entity-header :path
+                                                            [(doto (text-field "path-name" selected #(rename-entity! context :path selected % data/update-path))
+                                                               (.setDisable (= "animate" (:mode @(:state context)))))])
+                                  (properties/field-row (tr context "target-slot")
+                                                        [(choice "path-target" (into [] (comp (filter #(= "path" (get-in % [:attachment :type]))) (map :id)) (:slots doc)) (:target constraint) #(update-constraint {:target %}))])
+                                  (properties/field-row (tr context "constrained-bones")
+                                                        [(text-field "path-bones" (coll/join-to-string ", " (:bones constraint)) #(update-constraint {:bones (into [] (comp (map string/trim) (remove string/blank?)) (string/split % #","))}))])
                                   (field "path-order" "constraint-order" (:order constraint) #(update-constraint {:order (long %)}))
-                                  (choice "path-position-mode" ["fixed" "percent"] (:position-mode constraint) #(update-constraint {:position-mode %}))
-                                  (choice "path-spacing-mode" ["length" "fixed" "percent" "proportional"] (:spacing-mode constraint) #(update-constraint {:spacing-mode %}))
-                                  (choice "path-rotate-mode" ["tangent" "chain" "chainScale"] (:rotate-mode constraint) #(update-constraint {:rotate-mode %}))
+                                  (properties/field-row (tr context "position") [(choice "path-position-mode" ["fixed" "percent"] (:position-mode constraint) #(update-constraint {:position-mode %}))])
+                                  (properties/field-row (tr context "spacing") [(choice "path-spacing-mode" ["length" "fixed" "percent" "proportional"] (:spacing-mode constraint) #(update-constraint {:spacing-mode %}))])
+                                  (properties/field-row (tr context "rotation") [(choice "path-rotate-mode" ["tangent" "chain" "chainScale"] (:rotate-mode constraint) #(update-constraint {:rotate-mode %}))])
                                   (field "path-rotation" "rotation" (:rotation constraint) #(update-constraint {:rotation %}))])]
               [(property-section context "rig-advanced-follow" false
                                  (mapv (fn [property]
@@ -2250,21 +2553,22 @@
                                                        (:time @(:state context))) selected)
             update-constraint (fn [changes] (setup-change! context #(data/update-transform % selected changes)))
             mix-fields ["mix-rotate" "mix-x" "mix-y" "mix-scale-x" "mix-scale-y" "mix-shear-y"]]
-        (into [(label (tr context "transform-constraint"))
-               (doto (text-field "transform-name" selected #(rename-entity! context :transform selected % data/update-transform))
-                 (.setDisable (= "animate" (:mode @(:state context)))))
+        (into [(properties/entity-header :transform
+                                         [(doto (text-field "transform-name" selected #(rename-entity! context :transform selected % data/update-transform))
+                                            (.setDisable (= "animate" (:mode @(:state context)))))])
                (property-section context "property-constraint-setup" false
-                                 [(label (tr context "target"))
-                                  (choice "transform-target" (into [] (remove (set (:bones constraint))) (mapv :id (:bones doc))) (:target constraint)
-                                          #(update-constraint {:target %}))
-                                  (label (tr context "constrained-bones"))
-                                  (text-field "transform-bones" (coll/join-to-string ", " (:bones constraint))
-                                              #(update-constraint {:bones (into [] (comp (map string/trim) (remove string/blank?)) (string/split % #","))}))
+                                 [(properties/field-row (tr context "target")
+                                                        [(choice "transform-target" (into [] (remove (set (:bones constraint))) (mapv :id (:bones doc))) (:target constraint)
+                                                                 #(update-constraint {:target %}))])
+                                  (properties/field-row (tr context "constrained-bones")
+                                                        [(text-field "transform-bones" (coll/join-to-string ", " (:bones constraint))
+                                                                     #(update-constraint {:bones (into [] (comp (map string/trim) (remove string/blank?)) (string/split % #","))}))])
                                   (field "transform-order" "constraint-order" (:order constraint 0) #(update-constraint {:order (long %)}))
-                                  (choice "transform-space" ["world" "local"] (if (:local constraint) "local" "world")
-                                          #(update-constraint {:local (= "local" %)}))
-                                  (choice "transform-mode" ["absolute" "relative"] (if (:relative constraint) "relative" "absolute")
-                                          #(update-constraint {:relative (= "relative" %)}))])]
+                                  (properties/field-row ""
+                                                        [(choice "transform-space" ["world" "local"] (if (:local constraint) "local" "world")
+                                                                 #(update-constraint {:local (= "local" %)}))
+                                                         (choice "transform-mode" ["absolute" "relative"] (if (:relative constraint) "relative" "absolute")
+                                                                 #(update-constraint {:relative (= "relative" %)}))])])]
               (into (mapv (fn [property]
                             (field (str "transform-" property) property (get constraint (keyword property) 1.0)
                                    #(pose-change! context (fn [d]
@@ -2285,64 +2589,123 @@
                          (data/sample-ik doc (:id (animation context doc)) (:time @(:state context)))
                          (:ik doc)) selected)
             update-ik (partial update-ik-pose! context selected)]
-        [(row [(label "IK")
-               (button context "ik-select-target" "target"
-                       #(do (set-selection! context :bone (:target ik)) (select-tool! context "move")))])
-         (doto (text-field "ik-name" selected #(rename-entity! context :ik selected % data/update-ik))
-           (.setDisable (= "animate" (:mode @(:state context)))))
+        [(properties/entity-header :ik
+                                   [(doto (text-field "ik-name" selected #(rename-entity! context :ik selected % data/update-ik))
+                                      (.setDisable (= "animate" (:mode @(:state context)))))
+                                    (properties/icon-group
+                                      [(properties/icon-button!
+                                         (button context "ik-select-target" "target"
+                                                 #(do (set-selection! context :bone (:target ik)) (select-tool! context "move")))
+                                         :target)])])
          (property-section context "property-constraint-setup" false
-                           [(label (tr context "target"))
-                            (choice "ik-target" (mapv :id (:bones doc)) (:target ik)
-                                    #(setup-change! context (fn [d] (data/update-ik d selected {:target %}))))
-                            (label (tr context "constrained-bones"))
-                            (text-field "ik-bones" (coll/join-to-string ", " (:bones ik))
-                                        #(setup-change! context (fn [d] (data/update-ik d selected {:bones (into [] (comp (map string/trim) (remove string/blank?)) (string/split % #","))}))))
+                           [(properties/field-row (tr context "target")
+                                                  [(choice "ik-target" (mapv :id (:bones doc)) (:target ik)
+                                                           #(setup-change! context (fn [d] (data/update-ik d selected {:target %}))))])
+                            (properties/field-row (tr context "constrained-bones")
+                                                  [(text-field "ik-bones" (coll/join-to-string ", " (:bones ik))
+                                                               #(setup-change! context (fn [d] (data/update-ik d selected {:bones (into [] (comp (map string/trim) (remove string/blank?)) (string/split % #","))}))))])
                             (field "ik-order" "constraint-order" (:order ik 0) #(setup-change! context (fn [d] (data/update-ik d selected {:order (long %)}))))])
          (field "ik-mix" "mix" (:mix ik) #(update-ik {:mix %}))
          (field "ik-softness" "softness" (:softness ik 0.0) #(update-ik {:softness %}))
+         (properties/field-row (tr context "ik-bend")
+                               [(choice "ik-bend" ["+" "−"] (if (:bend-positive ik) "+" "−")
+                                        #(update-ik {:bend-positive (= "+" %)}))])
          (property-section context "property-bone-length" true
                            [(constraint-length-controls context doc :ik selected "ik")])
          (doto (identify! (CheckBox. (tr context "uniform")) "ik-uniform")
            (.setSelected (boolean (:uniform ik)))
            (.setDisable (= "animate" (:mode @(:state context))))
            (.setOnAction (ui/event-handler event
-                           (setup-change! context (fn [d] (data/update-ik d selected {:uniform (.isSelected ^CheckBox (.getSource event))}))))))
-         (choice "ik-bend" ["+" "−"] (if (:bend-positive ik) "+" "−")
-                 #(update-ik {:bend-positive (= "+" %)}))])
-      [(label (tr context "select-help"))])))
+                           (setup-change! context (fn [d] (data/update-ik d selected {:uniform (.isSelected ^CheckBox (.getSource event))}))))))])
+      [(doto (label (tr context "select-help")) (ui/add-style! "inspector-muted-label"))])))
+
+(defn- place-draw-order! [context id target after]
+  (let [state @(:state context)
+        doc (document context)
+        order (mapv :id (:slots (sampled-slots context doc)))
+        remaining (filterv #(not= id %) order)
+        index (.indexOf ^java.util.List remaining target)]
+    (when (and (not= id target) (contains? (set order) id) (<= 0 index))
+      (let [index (+ index (if after 1 0))
+            reordered (into (conj (subvec remaining 0 index) id) (subvec remaining index))]
+        (when (not= order reordered)
+          (set-selection! context :slot id)
+          (swap! (:state context) assoc :tree-selection [[:slot id :draw-order]])
+          (if (= "animate" (:mode state))
+            (pose-change! context #(slots/set-draw-order-keyframe % (:id (animation context %)) (:time state) reordered))
+            (setup-change! context #(slots/reorder-setup-slots % reordered))))))))
+
+(defn- move-draw-order! [context id delta]
+  (let [order (mapv :id (:slots (sampled-slots context (document context))))
+        index (.indexOf ^java.util.List order id)
+        target (+ index delta)]
+    (when (and (<= 0 index) (<= 0 target) (< target (count order)))
+      (place-draw-order! context id (order target) (pos? delta)))))
 
 (defn- object-inspector [context doc]
   (let [{:keys [selected-kind selected mode time]} @(:state context)
         context (assoc context :inspector-selection (select-keys @(:state context) [:mode :animation :selected-kind :selected]))
         slot (selected-slot context doc)
+        attachment-type (get-in slot [:attachment :type])
         controls (if (and slot (= "animate" mode))
-                   [(properties/field-row (tr context "attachment")
-                                          [(doto (text-field "slot-name" (or (second (:selected-attachment @(:state context))) (:id slot))
-                                                             #(rename-entity! (assoc context :attachment-edit-slot selected) :slot selected % data/update-slot))
-                                             (.setDisable true))])]
+                   [(properties/entity-header (case attachment-type "mesh" :mesh "linkedmesh" :linkedmesh "path" :path "clipping" :clipping "boundingbox" :boundingbox :slot)
+                                              [(doto (text-field "slot-name" (or (second (:selected-attachment @(:state context))) (:id slot))
+                                                                 #(rename-entity! (assoc context :attachment-edit-slot selected) :slot selected % data/update-slot))
+                                                 (.setDisable true))])]
                    (entity-inspector-content context doc))
-        controls (if (and slot (= "animate" mode)
-                          (contains? #{"mesh" "path" "boundingbox" "clipping"} (get-in slot [:attachment :type]))
-                          (editable-preview-attachment context doc))
-                   (into controls
-                         [(properties/field-row (tr context "mesh-animation")
-                                                [(button context "edit-deform" "edit-mesh"
-                                                         (fn edit-deform []
-                                                           (swap! (:state context) assoc :tool (if (= "mesh" (get-in slot [:attachment :type])) "mesh" "path") :mesh-mode "modify"
-                                                                  :property "deform" :playing false :inspector-token nil)
-                                                           (when-let [root (:root context)]
-                                                             (when-let [tabs (.lookup ^Node root "#skeletal-timeline-tabs")]
-                                                               (.select (.getSelectionModel ^TabPane tabs) 0)))))
-                                                 (properties/key-button! (button context "key-deform" "key-deform"
-                                                                                 (fn key-deform []
-                                                                                   (attempt! context
-                                                                                             (fn record-deform []
-                                                                                               (swap! (:state context) assoc :property "deform")
-                                                                                               (set-key! context)))))
-                                                                         (coll/any? #(and (= selected (:slot %))
-                                                                                          (coll/any? (fn [key] (< (abs (- (double (:time key)) (double time))) 1.0e-6)) (:keys %)))
-                                                                                    (:deforms (animation context (or (get-in @(:state context) [:pending-pose :baseline]) doc))))
-                                                                         nil)])])
+        has-deform (and slot (= "animate" mode)
+                        (contains? #{"mesh" "path" "boundingbox" "clipping"} attachment-type)
+                        (editable-preview-attachment context doc))
+        has-mesh-setup (and slot (= "animate" mode)
+                            (contains? #{"region" "mesh"} attachment-type))
+        controls (if (or has-deform has-mesh-setup)
+                   (let [deform-button (when has-deform
+                                         (properties/icon-button!
+                                           (button context "edit-deform" "edit-deform"
+                                                   (fn edit-deform []
+                                                     (swap! (:state context) assoc :tool (if (= "mesh" attachment-type) "mesh" "path") :mesh-mode "modify"
+                                                            :property "deform" :playing false :inspector-token nil)
+                                                     (when-let [root (:root context)]
+                                                       (when-let [tabs (.lookup ^Node root "#skeletal-timeline-tabs")]
+                                                         (.select (.getSelectionModel ^TabPane tabs) 0)))))
+                                           :edit-deform))
+                         setup-actions (when has-mesh-setup
+                                         [(doto ^Button (properties/icon-button!
+                                                          (doto (button context "edit-topology" "edit-mesh"
+                                                                        #(open-mesh-setup! context (:id slot) (:preview-attachment-key slot) open-topology!))
+                                                            (.setTooltip (Tooltip. (str (tr context "edit-mesh") " — " (tr context "mesh-topology-help")))))
+                                                          :edit-mesh)
+                                            (.setDisable (not= "mesh" attachment-type)))
+                                          (properties/icon-button!
+                                            (doto (button context "setup-remesh" "setup-remesh-short"
+                                                          #(open-mesh-setup! context (:id slot) (:preview-attachment-key slot) trace-mesh!))
+                                              (.setTooltip (Tooltip. (tr context "setup-remesh"))))
+                                            :smart-mesh)
+                                          (doto ^Button (properties/icon-button!
+                                                          (doto (button context "setup-rebind" "setup-rebind-short"
+                                                                        #(open-mesh-setup! context (:id slot) (:preview-attachment-key slot)
+                                                                                           (fn open-weights [context] (select-tool! context "weights"))))
+                                                            (.setTooltip (Tooltip. (tr context "setup-rebind"))))
+                                                          :weights)
+                                            (.setDisable (not= "mesh" attachment-type)))])
+                         group (properties/icon-group (cond-> []
+                                                        deform-button (conj deform-button)
+                                                        setup-actions (into setup-actions)))
+                         key-deform (when has-deform
+                                      (properties/key-button!
+                                        (button context "key-deform" "key-deform"
+                                                (fn key-deform []
+                                                  (attempt! context
+                                                            (fn record-deform []
+                                                              (swap! (:state context) assoc :property "deform")
+                                                              (set-key! context)))))
+                                        (coll/any? #(and (= selected (:slot %))
+                                                         (coll/any? (fn [key] (< (abs (- (double (:time key)) (double time))) 1.0e-6)) (:keys %)))
+                                                   (:deforms (animation context (or (get-in @(:state context) [:pending-pose :baseline]) doc))))
+                                        nil))
+                         row-controls (cond-> [group (doto (Region.) (HBox/setHgrow Priority/ALWAYS))]
+                                        key-deform (conj key-deform))]
+                     (conj controls (properties/field-row (tr context (if has-deform "mesh-animation" "property-mesh-tools")) row-controls)))
                    controls)
         controls (if slot
                    (into controls (slot-view/management-inspector
@@ -2355,7 +2718,7 @@
                    controls)
         controls (if (and slot (= "animate" mode) (animation context doc))
                    (into controls
-                         (slot-view/inspector {:document doc :key-document (or (get-in @(:state context) [:pending-pose :baseline]) doc) :animation-id (:id (animation context doc))
+                         (slot-view/inspector {:tree-draw-order true :document doc :key-document (or (get-in @(:state context) [:pending-pose :baseline]) doc) :animation-id (:id (animation context doc))
                                                :slot-id selected :time time :sections {:state (:state context) :scope {:selected-kind selected-kind :mode mode} :tr #(tr context %)}
                                                :current-time (fn current-playhead [] (:time @(:state context))) :tr #(tr context %)
                                                :pose-change! (fn preview-slot-animation [f] (pose-change! context f))
@@ -2365,7 +2728,8 @@
       controls
       (into controls
             [(property-section context "skin-membership" false
-                               [(label (str (tr context "skin-membership") " · " (:active-skin doc "default")))
+                               [(doto (label (str (tr context "skin-membership") " · " (:active-skin doc "default")))
+                                  (ui/add-style! "inspector-muted-label"))
                                 (doto (identify! (CheckBox. (tr context "skin-required")) "skin-required")
                                   (.setSelected (skin/required? doc selected-kind selected))
                                   (.setDisable (= "animate" mode))
@@ -2415,8 +2779,12 @@
            :selected-kind (if active :slot :attachment)
            :selected (if active slot [slot id skin]) :selected-bones #{}
            :selected-slots (if active #{slot} #{}) :inspector-token nil
-           :vertex 0 :vertices #{} :mesh-pivot nil :bind-bones nil
+           :vertex 0 :vertices #{} :mesh-edge nil :mesh-pivot nil :bind-bones nil
            :selected-key nil :selected-keys #{})))
+
+(defn- tree-entry-key [{:keys [kind id slot skin draw-order]}]
+  (cond-> [kind (if (= :attachment kind) [slot id skin] id)]
+    draw-order (conj :draw-order)))
 
 (defn- sync-tree-selection! [context entries]
   (let [doc (document context)
@@ -2431,8 +2799,7 @@
       (select-weight-bones! context (mapv :id entries)))
     (when (pos? (count entries))
       (swap! (:state context) assoc
-             :tree-selection (mapv (fn tree-key [{:keys [kind id slot skin]}]
-                                     [kind (if (= :attachment kind) [slot id skin] id)]) entries)
+             :tree-selection (mapv tree-entry-key entries)
              :selected-bones (coll/into-> entries #{} (filter #(= :bone (:kind %))) (map :id))
              :selected-slots (coll/into-> entries #{}
                                (keep (fn selected-slot-id [{:keys [kind id slot]}]
@@ -2455,6 +2822,7 @@
 (defn- entity-inspector [context doc]
   (let [state (:state context)
         panel (if (:binding @state) :weights (:rigging-panel @state :properties))
+        locked (boolean (:inspector-locked @state))
         content (column
                   (case panel
                     :weights (weights-inspector context doc)
@@ -2465,18 +2833,28 @@
                       (inactive-attachment-inspector context doc)
                       (object-inspector context doc))))
         lock (doto (identify! (ToggleButton. "") "inspector-lock")
-               (.setGraphic (doto (SVGPath.)
-                              (.setContent "M3,7 L3,4 C3,-1 11,-1 11,4 L11,7 M1,7 L13,7 L13,18 L1,18 Z")
-                              (.setFill Color/TRANSPARENT) (.setStroke (Color/web "#cbd0d5")) (.setStrokeWidth 1.5)))
-               (.setSelected (boolean (:inspector-locked @state)))
+               (.setContentDisplay ContentDisplay/GRAPHIC_ONLY)
+               (.setGraphic (properties/icon (if locked :lock-closed :lock-open)))
+               (.setSelected locked)
+               (.setFocusTraversable false)
                (.setTooltip (Tooltip. (tr context "inspector-lock")))
                (.setAccessibleText (tr context "inspector-lock")))
-        more (doto (identify! (MenuButton. "⋯") "inspector-menu") (.setFocusTraversable false))
-        heading (doto (label (tr context "properties"))
+        more (doto (identify! (MenuButton. "") "inspector-menu")
+               (.setContentDisplay ContentDisplay/GRAPHIC_ONLY)
+               (.setGraphic (properties/icon :menu-dots))
+               (.setFocusTraversable false))
+        [panel-icon panel-title] (case panel
+                                   :weights [:tab-weights "tool-weights"]
+                                   :skins [:tab-skins "skins"]
+                                   [:tab-properties "properties"])
+        heading (doto (label (tr context panel-title))
                   (.setMaxWidth Double/MAX_VALUE) (HBox/setHgrow Priority/ALWAYS))
-        header (doto (row [heading lock more]) (-> .getStyleClass (.add "inspector-heading")))
-        tabs (doto (row (mapv (fn [[id title]]
+        header (doto (row [(properties/icon panel-icon) heading lock more])
+                 (-> .getStyleClass (.add "inspector-heading")))
+        tabs (doto (row (mapv (fn [[id title icon-kind]]
                                 (doto (identify! (ToggleButton. (tr context title)) (str "rigging-" (name id)))
+                                  (.setGraphic (properties/icon icon-kind))
+                                  (.setContentDisplay ContentDisplay/LEFT)
                                   (.setSelected (= panel id))
                                   (.setFocusTraversable false)
                                   (.setMaxWidth Double/MAX_VALUE) (HBox/setHgrow Priority/ALWAYS)
@@ -2486,33 +2864,50 @@
                                                   (when (and (= panel :weights) (not= id :weights))
                                                     (swap! state assoc :tool "move"))
                                                   (when (= id :weights) (select-tool! context "weights"))))))
-                              [[:properties "properties"] [:weights "tool-weights"] [:skins "skins"]]))
+                              [[:properties "properties" :tab-properties]
+                               [:weights "tool-weights" :tab-weights]
+                               [:skins "skins" :tab-skins]]))
                (-> .getStyleClass (.add "inspector-tabs")))
         animated (= "animate" (:mode @state))
-        auto-key (doto (identify! (ToggleButton. "●") "inspector-auto-key")
-                   (.setSelected (boolean (:auto-key @state)))
+        auto-key-on (boolean (:auto-key @state))
+        auto-key (doto (identify! (ToggleButton. "") "inspector-auto-key")
+                   (.setContentDisplay ContentDisplay/GRAPHIC_ONLY)
+                   (.setGraphic (properties/icon (if auto-key-on :auto-key :auto-key-off)))
+                   (.setSelected auto-key-on)
+                   (.setFocusTraversable false)
+                   (.setTooltip (Tooltip. (tr context "auto-key")))
                    (.setAccessibleText (tr context "auto-key"))
                    (.setOnAction (ui/event-handler event
-                                   (swap! state assoc :auto-key (.isSelected ^ToggleButton (.getSource event)) :inspector-token nil))))
+                                   (let [enabled (.isSelected ^ToggleButton (.getSource event))]
+                                     (.setGraphic ^ToggleButton (.getSource event) (properties/icon (if enabled :auto-key :auto-key-off)))
+                                     (swap! state assoc :auto-key enabled :inspector-token nil)))))
         frame (doto (number-field "inspector-frame" (* (:fps @state 30.0) (:time @state 0.0))
                                   (fn set-inspector-frame [frame]
                                     (let [time (/ (max 0.0 frame) (:fps @state 30.0))]
                                       (swap! state assoc :time time :preview-time time :playing false :inspector-token nil))))
-                (.setPrefWidth 54.0) (.setMinWidth 40.0) (.setMaxWidth 70.0))
-        clock (doto (properties/field-row (tr context "auto-key")
-                                          [auto-key (doto (label (tr context "current-frame")) (.setWrapText true) (.setMinWidth 38.0) (.setMaxWidth 58.0)) frame])
+                (ui/add-style! "inspector-compact-number")
+                (.setPrefWidth 54.0) (.setMinWidth 42.0) (.setMaxWidth 70.0))
+        spacer (doto (Region.) (HBox/setHgrow Priority/ALWAYS))
+        clock (doto (properties/card-block
+                      [(row [auto-key
+                             (doto (label (tr context "auto-key")) (ui/add-style! "inspector-field-label"))
+                             spacer
+                             (doto (label (tr context "current-frame")) (ui/add-style! "inspector-field-label"))
+                             frame])])
                 (.setManaged (and animated (= :properties panel)))
                 (.setVisible (and animated (= :properties panel))))
-        body (column [clock content])
+        body (doto (column [clock content])
+               (ui/add-style! "inspector-body"))
         box (doto (column [header tabs body])
               (.setId "skeletal-inspector-card")
               (-> .getStylesheets (.add (or (when-let [root (:root context)] (ui/user-data root ::inspector-stylesheet))
                                             (str (io/resource "skeletal-animation-inspector.css"))))))]
     (doseq [node [content body box]] (VBox/setVgrow node (if (= :weights panel) Priority/ALWAYS Priority/NEVER)))
-    (.setDisable content (boolean (:inspector-locked @state)))
-    (.setDisable clock (boolean (:inspector-locked @state)))
+    (.setDisable content locked)
+    (.setDisable clock locked)
     (.setOnAction lock (ui/event-handler event
                          (let [locked (.isSelected ^ToggleButton (.getSource event))]
+                           (.setGraphic ^ToggleButton (.getSource event) (properties/icon (if locked :lock-closed :lock-open)))
                            (swap! state assoc :inspector-locked locked)
                            (.setDisable content locked) (.setDisable clock locked))))
     (doseq [[expanded title] [[false "inspector-collapse"] [true "inspector-expand"]]]
@@ -2530,6 +2925,79 @@
         (.add (.getItems more) item)))
     [box]))
 
+(defn- tree-expansion-key [value]
+  [(:kind value) (or (:group-kind value) (:id value))])
+
+(defn- set-tree-expanded! [^TreeView tree expanded]
+  (when-let [root (.getRoot tree)]
+    (loop [pending (vec (.getChildren root))]
+      (when-let [^TreeItem item (peek pending)]
+        (.setExpanded item (boolean expanded))
+        (recur (into (pop pending) (.getChildren item)))))
+    (.setExpanded root true)))
+
+(defn- bone-descendant? [bones ancestor candidate]
+  (let [parents (coll/into-> bones {} (map (juxt :id :parent)))]
+    (loop [current candidate]
+      (cond
+        (nil? current) false
+        (= current ancestor) true
+        :else (recur (get parents current))))))
+
+(defn- reparent-bone! [context bone-id new-parent]
+  (let [doc (document context)
+        bone (entity (:bones doc) bone-id)]
+    (when (and (= "setup" (:mode @(:state context)))
+               bone
+               (not= bone-id new-parent)
+               (not= (:parent bone) new-parent)
+               (or (nil? new-parent)
+                   (and (entity (:bones doc) new-parent)
+                        (not (bone-descendant? (:bones doc) bone-id new-parent)))))
+      (setup-change! context #(data/update-bone % bone-id {:parent new-parent})))))
+
+(defn- move-slot-to-bone! [context slot-id bone-id]
+  (let [doc (document context)
+        slot (entity (:slots doc) slot-id)]
+    (when (and (= "setup" (:mode @(:state context)))
+               slot
+               (entity (:bones doc) bone-id)
+               (not= (:bone slot) bone-id))
+      (setup-change! context #(data/update-slot % slot-id {:bone bone-id})))))
+
+(defn- toggle-bone-visibility! [context bone-id]
+  (swap! (:state context) update :hidden-bones
+         (fn toggle-bone [hidden]
+           (let [hidden (or hidden #{})]
+             ((if (contains? hidden bone-id) disj conj) hidden bone-id))))
+  (when-let [^TreeView tree (:tree context)] (.refresh tree)))
+
+(defn- toggle-slot-visibility! [context slot-id]
+  (swap! (:state context) update :hidden-slots
+         (fn toggle-slot [hidden]
+           (let [hidden (or hidden #{})]
+             ((if (contains? hidden slot-id) disj conj) hidden slot-id))))
+  (when-let [^TreeView tree (:tree context)] (.refresh tree)))
+
+(defn- toggle-tree-attachment! [context {:keys [slot id]}]
+  (let [state @(:state context)
+        doc (document context)
+        animated (= "animate" (:mode state))
+        current (entity (:slots (if animated (sampled-slots context doc) doc)) slot)
+        active (and (:attachment current) (= id (get-in current [:attachment :name] slot)))]
+    (if animated
+      (let [anim (animation context doc)]
+        (when anim
+          (pose-change! context #(slots/set-keyframe % (:id anim) slot "attachment"
+                                                     {:time (:time state 0.0)
+                                                      :name (when-not active id)}))))
+      (setup-change! context
+                     (fn switch-setup-attachment [d]
+                       (if active
+                         (data/update-slot d slot {:attachment nil})
+                         (attachments/select-setup d slot id)))))
+    (when-let [^TreeView tree (:tree context)] (.refresh tree))))
+
 (defn- filter-tree! [^TreeItem item query]
   (let [children (filterv #(filter-tree! % query) (vec (.getChildren item)))
         matches (string/includes? (string/lower-case (str (:id (.getValue item)) " " (:label (.getValue item)))) query)]
@@ -2538,54 +3006,54 @@
     (or matches (pos? (count children)))))
 
 (defn- tree-structure [context doc]
-  [(:name doc) (:tree-search @(:state context)) (:auto-rigs doc)
+  [(:name doc) (:tree-search @(:state context)) (:tree-filters @(:state context)) (:auto-rigs doc)
    (mapv #(select-keys % [:id :parent]) (:bones doc))
    (mapv #(vector (select-keys % [:id :bone]) (tree-attachments context doc %)) (:slots doc))
    (mapv #(mapv :id (get doc %)) [:ik :transform :path :physics :animations])
-   (data/skin-names doc) (mapv :name (events/definitions doc))])
+   (data/skin-names doc) (mapv :name (events/definitions doc))
+   (mapv :id (:slots (sampled-slots context doc)))])
 
 (defn- refresh-tree! [context doc]
-  (let [previous (loop [pending (if-let [root (.getRoot ^TreeView (:tree context))] [root] []) result {}]
+  (let [state @(:state context)
+        hidden-filters (or (:tree-filters state) #{})
+        show-slots (not (contains? hidden-filters :slots))
+        show-attachments (and show-slots (not (contains? hidden-filters :attachments)))
+        previous (loop [pending (if-let [root (.getRoot ^TreeView (:tree context))] [root] []) result {}]
                    (if-let [^TreeItem item (peek pending)]
-                     (recur (into (pop pending) (.getChildren item)) (assoc result (.getValue item) (.isExpanded item)))
+                     (recur (into (pop pending) (.getChildren item))
+                            (assoc result (tree-expansion-key (.getValue item)) (.isExpanded item)))
                      result))
         items (atom {})
         add-bone (fn add-bone [bone]
                    (let [item (TreeItem. {:kind :bone :id (:id bone)})]
                      (swap! items assoc [:bone (:id bone)] item)
-                     (.setExpanded item (get previous (.getValue item) true))
+                     (.setExpanded item (get previous (tree-expansion-key (.getValue item)) true))
                      (.addAll (.getChildren item) ^java.util.Collection
                               (into (mapv add-bone (filterv #(= (:id bone) (:parent %)) (:bones doc)))
-                                    (map (fn [slot]
-                                           (let [child (TreeItem. {:kind :slot :id (:id slot)})]
-                                             (swap! items assoc [:slot (:id slot)] child)
-                                             (.setExpanded child (get previous (.getValue child) true))
-                                             (doseq [entry (tree-attachments context doc slot)]
-                                               (let [attachment (TreeItem. entry)]
-                                                 (.add (.getChildren child) attachment)
-                                                 (swap! items assoc [:attachment [(:id slot) (:id entry) (:skin entry)]] attachment)))
-                                             child)))
-                                    (filterv #(= (:id bone) (:bone %)) (:slots doc))))
+                                    (when show-slots
+                                      (map (fn [slot]
+                                             (let [child (TreeItem. {:kind :slot :id (:id slot)})]
+                                               (swap! items assoc [:slot (:id slot)] child)
+                                               (.setExpanded child (get previous (tree-expansion-key (.getValue child)) true))
+                                               (when show-attachments
+                                                 (doseq [entry (tree-attachments context doc slot)]
+                                                   (let [attachment (TreeItem. entry)]
+                                                     (.add (.getChildren child) attachment)
+                                                     (swap! items assoc [:attachment [(:id slot) (:id entry) (:skin entry)]] attachment))))
+                                               child))
+                                           (filterv #(= (:id bone) (:bone %)) (:slots doc))))))
                      item))
         root (TreeItem. {:kind :root :id (or (:name doc) "Skeleton")})
-        selected [(:selected-kind @(:state context)) (:selected @(:state context))]]
+        selected (or (coll/first-where #(= [(:selected-kind state) (:selected state)] (subvec % 0 2))
+                                       (:tree-selection state))
+                     [(:selected-kind state) (:selected state)])
+        constraints-group (TreeItem. {:kind :group :group-kind :constraints :id (tr context "constraints")})]
     (.addAll (.getChildren root) ^java.util.Collection (mapv add-bone (filterv #(nil? (:parent %)) (:bones doc))))
-    (doseq [ik (:ik doc)]
-      (let [item (TreeItem. {:kind :ik :id (:id ik)})]
-        (swap! items assoc [:ik (:id ik)] item)
-        (.add (.getChildren root) item)))
-    (doseq [constraint (:transform doc)]
-      (let [item (TreeItem. {:kind :transform :id (:id constraint)})]
-        (swap! items assoc [:transform (:id constraint)] item)
-        (.add (.getChildren root) item)))
-    (doseq [constraint (:path doc)]
-      (let [item (TreeItem. {:kind :path :id (:id constraint)})]
-        (swap! items assoc [:path (:id constraint)] item)
-        (.add (.getChildren root) item)))
-    (doseq [constraint (:physics doc)]
-      (let [item (TreeItem. {:kind :physics :id (:id constraint)})]
-        (swap! items assoc [:physics (:id constraint)] item)
-        (.add (.getChildren root) item)))
+    (doseq [[kind section] [[:ik :ik] [:transform :transform] [:path :path] [:physics :physics]]
+            constraint (get doc section)]
+      (let [item (TreeItem. {:kind kind :id (:id constraint)})]
+        (swap! items assoc [kind (:id constraint)] item)
+        (.add (.getChildren constraints-group) item)))
     (doseq [{:keys [id parent slot bones controls target]} (rig-ui/groups doc)]
       (let [item (get @items [:path id])
             host (if parent (get @items [:bone parent]) root)
@@ -2596,33 +3064,46 @@
                     (when-let [old-parent (.getParent child)] (.remove (.getChildren old-parent) child))
                     (.add (.getChildren destination) child))]
         (.setValue ^TreeItem item {:kind :path :id id :label (str slot " · " (tr context "rig-path-group"))})
-        (.setExpanded ^TreeItem item (get previous (.getValue ^TreeItem item) true))
-        (.setExpanded driven (get previous (.getValue driven) false))
-        (.setExpanded advanced (get previous (.getValue advanced) false))
+        (.setExpanded ^TreeItem item (get previous (tree-expansion-key (.getValue ^TreeItem item)) true))
+        (.setExpanded driven (get previous (tree-expansion-key (.getValue driven)) false))
+        (.setExpanded advanced (get previous (tree-expansion-key (.getValue advanced)) false))
         (move! item host)
         (doseq [[index control] (mapv vector (range (count controls)) controls)]
-          (let [child (get @items [:bone control])]
+          (when-let [child (get @items [:bone control])]
             (.setValue ^TreeItem child {:kind :bone :id control :label (str (tr context "rig-control-index") " " (inc index))})
             (move! child item)))
         (.add (.getChildren ^TreeItem item) driven)
-        (doseq [bone bones] (move! (get @items [:bone bone]) driven))
+        (doseq [bone bones]
+          (when-let [b (get @items [:bone bone])] (move! b driven)))
         (.add (.getChildren ^TreeItem item) advanced)
-        (let [child (get @items [:slot target])]
+        (when-let [child (get @items [:slot target])]
           (.setValue ^TreeItem child {:kind :slot :id target :label (tr context "rig-path-shape")})
           (move! child advanced))))
-    (doseq [[kind title values] [[:slot "draw-order" (mapv :id (:slots doc))]
-                                 [:skin "skins" (data/skin-names doc)]
-                                 [:animation "animations" (mapv :id (:animations doc))]
-                                 [:event "events" (mapv :name (events/definitions doc))]]]
-      (let [group (TreeItem. {:kind :group :id (tr context title)})]
-        (.setExpanded group (get previous (.getValue group) false))
+    (when-not (contains? hidden-filters :constraints)
+      (let [n (.size (.getChildren constraints-group))
+            title (tr context "constraints")]
+        (.setValue constraints-group {:kind :group :group-kind :constraints :id title
+                                      :label (if (pos? n) (str title " (" n ")") title)})
+        (.setExpanded constraints-group (get previous (tree-expansion-key (.getValue constraints-group)) (pos? n)))
+        (.add (.getChildren root) constraints-group)))
+    (doseq [[filter-key kind title values]
+            [[:draw-order :slot "draw-order" (mapv :id (:slots (sampled-slots context doc)))]
+             [:events :event "events" (mapv :name (events/definitions doc))]
+             [:animations :animation "animations" (mapv :id (:animations doc))]
+             [:skins :skin "skins" (data/skin-names doc)]]
+            :when (not (contains? hidden-filters filter-key))]
+      (let [group-title (tr context title)
+            n (count values)
+            group (TreeItem. {:kind :group :group-kind filter-key :id group-title
+                              :label (if (pos? n) (str group-title " (" n ")") group-title)})]
+        (.setExpanded group (get previous (tree-expansion-key (.getValue group)) false))
         (.addAll (.getChildren group) ^java.util.Collection
                  (mapv (fn [id]
                          (let [item (TreeItem. (cond-> {:kind kind :id id} (= :slot kind) (assoc :draw-order true)))]
-                           (swap! items #(if (contains? % [kind id]) % (assoc % [kind id] item)))
+                           (swap! items assoc (tree-entry-key (.getValue item)) item)
                            item)) values))
         (.add (.getChildren root) group)))
-    (let [query (string/lower-case (string/trim (:tree-search @(:state context) "")))]
+    (let [query (string/lower-case (string/trim (:tree-search state "")))]
       (when-not (string/blank? query) (filter-tree! root query)))
     (.setExpanded root true)
     (swap! (:state context) assoc :refreshing true)
@@ -2712,11 +3193,13 @@
       :else label)))
 
 (defn- transport! [context command]
-  (if (:binding @(:state context))
-    (when (= :play command) (finish-binding! context))
-    (when-let [clip (animation context (document context))]
-      (let [times (coll/into-> (timeline-tracks context (document context)) [] (mapcat :keys) (map :time))]
-        (swap! (:state context) navigation/transport-state command (:duration clip) times)))))
+  (if (and (= :play command) (= "setup" (:mode @(:state context))) (= "mesh" (:tool @(:state context))))
+    (swap! (:state context) assoc :tool "move" :vertices #{} :mesh-edge nil :inspector-token nil)
+    (if (:binding @(:state context))
+      (when (= :play command) (finish-binding! context))
+      (when-let [clip (animation context (document context))]
+        (let [times (coll/into-> (timeline-tracks context (document context)) [] (mapcat :keys) (map :time))]
+          (swap! (:state context) navigation/transport-state command (:duration clip) times))))))
 
 (defn- install-transport-shortcuts! [context]
   (navigation/install-shortcuts! (:root context) (fn transport-command [command] (transport! context command))))
@@ -2754,7 +3237,7 @@
 
 (defn- batch-keys! [context operation remap-time]
   (attempt! context
-            #(let [doc (g/node-value (:resource-node context) :document) refs (selected-key-refs context doc)]
+            #(let [doc (baseline-document context) refs (selected-key-refs context doc)]
                (when (pos? (count refs))
                  (let [updated (operation doc (:id (animation context doc)) refs)
                        valid (set (timeline/all-key-refs updated (:id (animation context doc))))
@@ -2765,7 +3248,7 @@
 (defn- draw-timeline! [context]
   (let [^Canvas canvas (:timeline context) gc (.getGraphicsContext2D canvas)
         width (.getWidth canvas) height (.getHeight canvas)
-        doc (g/node-value (:resource-node context) :document) state @(:state context)
+        doc (baseline-document context) state @(:state context)
         tracks (timeline-tracks context doc)]
     (.setFill gc (Color/web "#242424")) (.fillRect gc 0.0 0.0 width height)
     (.setFill gc (Color/web "#454649")) (.fillRect gc 0.0 0.0 width 28.0)
@@ -2857,6 +3340,20 @@
                                               [i (Math/hypot (- x px) (- y py))]))
                                           (range (count points)) points)))]
         (when (and nearest (< (double (second nearest)) 14.0)) (first nearest))))))
+
+(defn- nearest-mesh-edge [context doc x y]
+  (when-let [slot (selected-slot context doc)]
+    (when (= "mesh" (get-in slot [:attachment :type]))
+      (let [points (mapv #(screen context %) (partitionv 2 (attachment-points context doc slot (:transforms (evaluated-pose context doc)))))
+            edges (coll/into-> (partitionv 3 (get-in slot [:attachment :triangles])) #{}
+                    (mapcat (fn [[a b c]] [(vec (sort [a b])) (vec (sort [b c])) (vec (sort [c a]))])))
+            hit (reduce (fn closest-edge [best [a b :as edge]]
+                          (let [[ax ay] (points a) [bx by] (points b)
+                                dx (- bx ax) dy (- by ay) length (+ (* dx dx) (* dy dy))
+                                t (if (pos? length) (max 0.0 (min 1.0 (/ (+ (* (- x ax) dx) (* (- y ay) dy)) length))) 0.0)
+                                distance (Math/hypot (- x (+ ax (* t dx))) (- y (+ ay (* t dy))))]
+                            (if (< distance (:distance best 7.0)) {:edge edge :distance distance} best))) nil (sort edges))]
+        (:edge hit)))))
 
 (defn- drag-bone [context doc bone tool start target]
   (let [transforms (:transforms (evaluated-pose context doc))
@@ -2987,7 +3484,7 @@
   (attempt! context
             (fn finish-ik []
               (let [{:keys [document bones]} (:ik-pick @(:state context))
-                    current (g/node-value (:resource-node context) :document)]
+                    current (baseline-document context)]
                 (when-not (and (= "setup" (:mode @(:state context))) (= document current) (pos? (count bones)))
                   (throw (ex-info (tr context "ik-selection-changed") {})))
                 (let [constrained (set bones)
@@ -3191,7 +3688,7 @@
 (declare key-properties! switch-workspace!)
 
 (defn- key-edited! [context]
-  (when-let [pending (tools/pending-document @(:state context) (g/node-value (:resource-node context) :document))]
+  (when-let [pending (tools/pending-document @(:state context) (baseline-document context))]
     (attempt! context #(commit! context pending))))
 
 (defn- rigging-events! [context]
@@ -3355,7 +3852,10 @@
                                                    (and (#{"path" "boundingbox" "clipping"} (get-in slot [:attachment :type])) (= "path" (:tool state)))))
                                 vertex (when (and primary (not controller) (or mesh-tool (#{"move" "rotate" "scale" "shear"} (:tool state))))
                                          (nearest-vertex context doc x y))
-                                other-slot (when (and primary (or mesh-frame mesh-tool) (nil? vertex) (nil? axis) (:show-images state true))
+                                edge (when (and primary mesh-tool (= "mesh" (:tool state)) (= "setup" (:mode state))
+                                                (nil? vertex) (not= "create" (:mesh-mode state)))
+                                       (nearest-mesh-edge context doc x y))
+                                other-slot (when (and primary (nil? edge) (or mesh-frame mesh-tool) (nil? vertex) (nil? axis) (:show-images state true))
                                              (let [hit (selection/pick-slot (render/render-plan (render-slots context doc (sampled-slots context doc) (evaluated-pose context doc))) [x y])]
                                                (when (and hit (not= hit (:id slot))) hit)))
                                 additive (or (.isShortcutDown ^MouseEvent event) (.isShiftDown ^MouseEvent event))
@@ -3363,13 +3863,14 @@
                                                 (or (nil? vertex) (.isAltDown ^MouseEvent event))
                                                 (let [[px py] (screen context (:pivot mesh-frame))]
                                                   (< (Math/hypot (- x px) (- y py)) 8.0)))
-                                vertex-box (and (or mesh-frame mesh-tool) (or box-select (and primary additive (nil? vertex))))
-                                mesh-transform (and primary mesh-frame (nil? vertex) (not additive) (not pivot-drag) (nil? other-slot))
+                                vertex-box (and (nil? edge) (or mesh-frame mesh-tool) (or box-select (and primary additive (nil? vertex))))
+                                mesh-transform (and primary mesh-frame (nil? edge) (nil? vertex) (not additive) (not pivot-drag) (nil? other-slot))
                                 selection (:vertices state #{})
                                 brush (and primary (not additive) mesh-tool (= "weights" (:tool state)) (not= "direct" (:brush-mode state)))
-                                create (and primary mesh-tool (= "mesh" (:tool state)) (= "create" (:mesh-mode state)) (nil? vertex))
-                                delete (and primary mesh-tool (= "mesh" (:tool state)) (some? vertex)
-                                            (or (= "delete" (:mesh-mode state)) (= 2 (.getClickCount ^MouseEvent event))))]
+                                create (and primary mesh-tool (= "setup" (:mode state)) (= "mesh" (:tool state)) (= "create" (:mesh-mode state)) (nil? vertex))
+                                delete (and primary mesh-tool (= "mesh" (:tool state)) (= "setup" (:mode state)) (or (some? vertex) (some? edge))
+                                            (not additive)
+                                            (or (= "delete" (:mesh-mode state)) (and (some? vertex) (= 2 (.getClickCount ^MouseEvent event)))))]
                             (cond
                               peer (when (not= peer (:name doc))
                                      (switch-workspace! context #(project/select % peer)))
@@ -3390,22 +3891,23 @@
                                   box-select (swap! (:state context) assoc :bone-selection-box
                                                     {:start [x y] :current [x y] :original (if additive (:selected-bones state #{}) #{})})
                                   create-bone nil
-                                  delete (do (swap! (:state context) assoc :vertices (if (contains? selection vertex) selection #{vertex}))
+                                  delete (do (swap! (:state context) assoc :mesh-edge edge :vertices (if edge (set edge) (if (contains? selection vertex) selection #{vertex})))
                                              (delete-vertices! context))
+                                  edge (swap! (:state context) assoc :mesh-edge edge :vertices (if additive (into selection edge) (set edge)) :inspector-token nil)
                                   create (attempt! context #(edit-mesh! context
                                                                         (fn [attachment binding]
                                                                           (mesh/insert-vertex attachment
                                                                                               (geometry/inverse-transform-point (:slot-transform binding) (world context x y))))))
                                   brush (when-let [draft (attempt! context #(brush-document context doc (world context x y) (:brush-strength state)))]
                                           (swap! (:state context) assoc :draft draft))
-                                  (some? vertex) (swap! (:state context) assoc :vertex vertex
+                                  (some? vertex) (swap! (:state context) assoc :mesh-edge nil :vertex vertex
                                                         :vertices (cond additive ((if (contains? selection vertex) disj conj) selection vertex)
                                                                         (contains? selection vertex) selection
                                                                         :else #{vertex})
                                                         :inspector-token nil)
                                   other-slot (do (set-selection! context :slot other-slot)
                                                  (swap! (:state context) assoc :tool "move" :vertices #{} :inspector-token nil))
-                                  mesh-tool (swap! (:state context) assoc :selection-box {:start [x y] :current [x y] :original (if additive selection #{})}
+                                  mesh-tool (swap! (:state context) assoc :mesh-edge nil :selection-box {:start [x y] :current [x y] :original (if additive selection #{})}
                                                    :vertices (if additive selection #{}))
                                   (and (nil? axis) (not mesh-tool))
                                   (let [transforms (:transforms (evaluated-pose context doc))
@@ -3448,7 +3950,7 @@
                                 (when-not (or create delete other-slot)
                                   (swap! (:state context) assoc :drag {:document doc :start [x y] :world (world context x y)
                                                                        :clear-on-click (and primary (not additive) (not create-bone) (not brush)
-                                                                                            (nil? vertex) (nil? axis) (not rotation-handle) (not pivot-drag)
+                                                                                            (nil? vertex) (nil? edge) (nil? axis) (not rotation-handle) (not pivot-drag)
                                                                                             (not controller) (not peer)
                                                                                             (or (false? (:show-bones state))
                                                                                                 (nil? (bone-at context doc (pose context doc) (:transforms (evaluated-pose context doc)) x y)))
@@ -3468,7 +3970,7 @@
                                                                                           (< (Math/hypot (- x bx) (- y by)) 12.0))))
                                                                        :pan pan :secondary secondary :pan-origin [(:pan-x state) (:pan-y state)]
                                                                        :vertices (:vertices @(:state context))
-                                                                       :vertex vertex :mesh-mode (:mesh-mode state) :bone (selected-bone context doc) :tool (:tool state)}))))
+                                                                       :vertex (or vertex (first edge)) :mesh-mode (:mesh-mode state) :bone (selected-bone context doc) :tool (:tool state)}))))
                             (when-let [drag (:drag @(:state context))]
                               (when (and primary (= "rotate" (:tool drag)) (:bone drag)
                                          (not (:mesh-frame drag)) (nil? (:vertex drag))
@@ -3588,10 +4090,25 @@
                                (attempt! context #(commit! context (or (:draft state)
                                                                        (create-bone-drag context (:document drag) (:bone drag) (:world drag) (:world drag) id))))
                                (set-selection! context :bone (if (:keep-parent drag) (:id (:bone drag)) id)))
-                             (when (and (= "mesh" (:tool drag)) (= "create" (:mesh-mode drag)) (some? (:vertex drag)))
-                               (when-let [target (nearest-vertex context (document context) (.getX ^MouseEvent event) (.getY ^MouseEvent event))]
-                                 (when (not= target (:vertex drag))
-                                   (attempt! context #(edit-mesh! context (fn [attachment _] (mesh/connect-vertices attachment [(:vertex drag) target])))))))
+                             (when (and (= "setup" (:mode state)) (= "mesh" (:tool drag)) (= "create" (:mesh-mode drag)) (some? (:vertex drag)))
+                               (let [x (.getX ^MouseEvent event) y (.getY ^MouseEvent event)
+                                     shift (.isShiftDown ^MouseEvent event)
+                                     target (when-not shift (nearest-vertex context (document context) x y))
+                                     start (:vertex drag)]
+                                 (when (> (Math/hypot (- x (first (:start drag))) (- y (second (:start drag)))) 3.0)
+                                   (attempt! context
+                                             #(edit-mesh! context
+                                                          (fn create-mesh-edge [attachment binding]
+                                                            (if (some? target)
+                                                              (mesh/connect-vertices attachment [start target])
+                                                              (let [[sx sy] (:world drag)
+                                                                    [tx ty] (world context x y)
+                                                                    point (if-not shift [tx ty]
+                                                                                  (if (> (abs (- tx sx)) (abs (- ty sy))) [tx sy] [sx ty]))
+                                                                    inserted (mesh/insert-vertex attachment (geometry/inverse-transform-point (:slot-transform binding) point))
+                                                                    end (first (:selection inserted))
+                                                                    connected (mesh/connect-vertices (:mesh inserted) [start end])]
+                                                                (assoc inserted :mesh (:mesh connected) :selection (:selection connected))))))))))
                              (when-not (:create-id drag)
                                (when-let [draft (:draft state)] (attempt! context #(commit-pose! context draft))))
                              (when (and (:clear-on-click drag) (nil? (:draft state))
@@ -3629,6 +4146,9 @@
                             (swap! (:state context) assoc :selected-bones (into #{} (map :id) (:bones (document context))))
                             (and mesh-tool (= KeyCode/A code) (.isShortcutDown ^javafx.scene.input.KeyEvent event))
                             (swap! (:state context) assoc :vertices (set (range (quot (count (get-in (selected-slot context (document context)) [:attachment :vertices])) 2))))
+                            (and (= KeyCode/ESCAPE code) (= "setup" (:mode state)) (= "mesh" (:tool state)))
+                            (do (swap! (:state context) dissoc :draft :drag :selection-box :mesh-edge)
+                                (swap! (:state context) assoc :tool "move" :vertices #{} :inspector-token nil))
                             (= KeyCode/ESCAPE code) (do (swap! (:state context) dissoc :draft :drag :selection-box :bone-selection-box :slot-selection-box :creation-slots) (set-selection! context nil nil))
                             (and (= KeyCode/L code) (.isShortcutDown ^javafx.scene.input.KeyEvent event) (.isShiftDown ^javafx.scene.input.KeyEvent event))
                             (key-properties! context (mapv :property (timeline-tracks context (document context))))
@@ -3655,7 +4175,7 @@
                           (let [x (.getX ^MouseEvent event) y (.getY ^MouseEvent event)
                                 pan (#{MouseButton/MIDDLE MouseButton/SECONDARY} (.getButton ^MouseEvent event))
                                 additive (or (.isShortcutDown ^MouseEvent event) (.isShiftDown ^MouseEvent event))
-                                doc (g/node-value (:resource-node context) :document)
+                                doc (baseline-document context)
                                 track (get (timeline-tracks context doc) (long (Math/floor (/ (- y 76.0) 23.0))))
                                 key (when track (coll/first-where #(< (Math/abs (- x (timeline-x context (:time %)))) 7.0) (:keys track)))
                                 ref (when key (key-ref track key))
@@ -3707,7 +4227,7 @@
                              (when (and key moved (not pan) (not= (:time key) (:time @(:state context))))
                                (attempt! context
                                          (fn []
-                                           (let [doc (g/node-value (:resource-node context) :document) id (:id (animation context doc)) time (:time @(:state context))
+                                           (let [doc (baseline-document context) id (:id (animation context doc)) time (:time @(:state context))
                                                  refs (selected-key-refs context doc) delta (- time (:time key))]
                                              (commit! context (timeline/move-keys doc id refs delta {}))
                                              (swap! (:state context) assoc :selected-key [(:property track) time]
@@ -3763,31 +4283,48 @@
                 (complete (:result result))
                 (catch Exception exception (message! context (.getMessage exception)))))))))))
 
-(defn- trace-mesh! [context]
+(defn- open-mesh-preview! [context topology-mode]
   (attempt! context
-            (fn open-trace []
+            (fn open-mesh-preview []
+              (require-current-inspector! context (document context))
               (when-not (= "setup" (:mode @(:state context)))
                 (throw (ex-info (tr context "mesh-setup-only") {})))
               (let [before (document context)
                     slot (selected-slot context before)
                     slot-id (:id slot)
                     file (io/file (:project-root context) (string/replace (get-in slot [:attachment :path]) #"^/" ""))]
+                (when (and topology-mode (not= "mesh" (get-in slot [:attachment :type])))
+                  (throw (ex-info (tr context "mesh-setup-only") {})))
+                (swap! (:state context) assoc :playing false)
                 (trace-view/show!
-                  {:host (:viewport context)
+                  {:host (:viewport context) :topology-mode topology-mode
                    :image-url (str (.toURI file))
                    :breadcrumb (str "root  ›  " (:bone slot) "  ›  " slot-id "  ›  " (get-in slot [:attachment :name] slot-id))
                    :revise (fn revise-trace [result uvs] (smart-mesh/revise-trace result slot-id uvs))
                    :settings (:trace-settings @(:state context))
                    :tr #(tr context %)
-                   :propose (smart-mesh/trace-proposer before (:project-root context) slot-id)
+                   :propose (if-not topology-mode
+                              (smart-mesh/trace-proposer before (:project-root context) slot-id)
+                              (fn existing-topology [_]
+                                (let [attachment (:attachment slot)
+                                      counts (frequencies (eduction (mapcat (fn [[a b c]] [(vec (sort [a b])) (vec (sort [b c])) (vec (sort [c a]))]))
+                                                                    (partitionv 3 (:triangles attachment))))
+                                      boundary (coll/into-> counts [] (keep (fn [[edge n]] (when (= 1 n) edge))))]
+                                  {:document before
+                                   :preview (update attachment :constrained-edges #(coll/into-> (into boundary %) [] (distinct)))
+                                   :report {"vertices" (quot (count (:uvs attachment)) 2) "manual" true}})))
                    :apply-result (fn apply-trace [result settings]
                                    (when-not (= before (document context))
                                      (throw (ex-info (tr context "trace-document-changed") {})))
-                                   (commit! context (:document result))
+                                   (when-not (= before (:document result))
+                                     (commit! context (:document result)))
                                    (swap! (:state context) assoc :trace-settings settings :tool "move" :vertices #{} :vertex 0 :inspector-token nil)
                                    (message! context (str (tr context "vertices") ": " (get-in result [:report "vertices"])
                                                           " · " (tr context "remesh-preserved") " " (get-in result [:report "deform_keys_preserved"] 0)
                                                           " · " (tr context "remesh-boundary") " " (get-in result [:report "outside_vertices"] 0))))})))))
+
+(defn- trace-mesh! [context]
+  (open-mesh-preview! context false))
 
 (defn- auto-rig! [context]
   (attempt! context
@@ -3900,7 +4437,7 @@
                       (message! context (str (tr context "exported") " " (:directory result)))))))
 
 (defn- save-native-project! [context destination]
-  (let [doc (g/node-value (:resource-node context) :document)
+  (let [doc (baseline-document context)
         chooser (doto (FileChooser.)
                   (.setTitle (tr context "save-spine"))
                   (.setInitialFileName (str (:name doc) ".spine")))]
@@ -4019,7 +4556,7 @@
         doc (document context)
         primary (selected-bone context doc)
         ids (when primary (transform-selection context doc primary))
-        baseline (g/node-value (:resource-node context) :document)
+        baseline (baseline-document context)
         before (when (> (count ids) 1) (pose context baseline))
         after (when (> (count ids) 1) (pose context doc))
         properties (coll/into-> transform-properties (vec properties)
@@ -4102,7 +4639,7 @@
                              (data/set-keyframe d (:id (animation context d)) (:bone track) property time (:value key) curve)))))))))
 
 (defn- curve-state [context]
-  (let [doc (g/node-value (:resource-node context) :document)
+  (let [doc (baseline-document context)
         state @(:state context)
         [property time] (or (:selected-key state) [(:property state) nil])
         track (coll/first-where #(= property (navigation/channel-id %)) (timeline-tracks context doc))
@@ -4336,12 +4873,42 @@
     (.setManaged details false)
     (.setVisible details false)))
 
-(defn- refresh! [context elapsed]
+(defn- refresh-tree-selection! [context]
+  (let [state @(:state context)
+        token (select-keys state [:selected-kind :selected :selected-bones :selected-slots :selected-attachment :tree-selection])]
+    (when (not= token (:tree-selection-token state))
+      (let [kind (:selected-kind state)
+            items (if-let [selection (:tree-selection state)]
+                    selection
+                    (if-let [attachment (:selected-attachment state)]
+                      [[:attachment attachment]]
+                      (if (#{:bone :slot} kind)
+                        (into (mapv #(vector :bone %) (:selected-bones state))
+                              (mapv #(vector :slot %) (:selected-slots state)))
+                        [[kind (:selected state)]])))
+            tree ^TreeView (:tree context)
+            model (.getSelectionModel tree)]
+        (swap! (:state context) assoc :refreshing true)
+        (when-not (= (set items) (coll/into-> (.getSelectedItems model) #{} (map #(tree-entry-key (.getValue ^TreeItem %)))))
+          (.clearSelection model)
+          (doseq [key items :let [item ^TreeItem (get (:tree-items state) key)] :when item]
+            (when-not (:tree-locked state)
+              (loop [parent (.getParent item)]
+                (when parent (.setExpanded parent true) (recur (.getParent parent)))))
+            (.select model item))
+          (when-not (:tree-locked state)
+            (when-let [item (get (:tree-items state)
+                                 (or (coll/first-where #(= [kind (:selected state)] (subvec % 0 2)) items)
+                                     (first items)))]
+              (.scrollTo tree (.getRow tree item)))))
+        (swap! (:state context) assoc :refreshing false :tree-selection-token token)))))
+
+(defn- refresh-resource! [context elapsed]
   (flush-drag-input! context)
   (refresh-mode-layout! context)
   (refresh-weight-dock! context)
   (let [state @(:state context)
-        baseline (g/node-value (:resource-node context) :document)
+        baseline (baseline-document context)
         pending (or (:pending-pose state) (:discarded-pose state))]
     (when (and pending (not= baseline (:baseline pending)))
       (swap! (:state context) dissoc :pending-pose :discarded-pose :pose-undo :pose-redo)))
@@ -4351,10 +4918,11 @@
         duration (double (or (:duration animation) 1.0))
         doc-changed (not= doc (:last-document state))
         animation-changed (not= (:id animation) (:last-animation state))
+        tree-order (mapv :id (:slots (sampled-slots context doc)))
         preview-attachment (when (= :slot (:selected-kind state))
                              (select-keys (entity (:slots (sampled-slots context doc)) (:selected state))
                                           [:preview-attachment-key :preview-editable-attachment]))
-        inspector-token [doc preview-attachment (:selected-attachment state) (:selected-kind state) (:selected state) (:vertex state) (:vertices state) (:weight-bone state) (:weight-bones state) (:weight-picked-bones state) (:mesh-mode state) (:brush-mode state) (:auto-key state) (:weight-clipboard state) (:rigging-panel state) (:binding state) (:locked-bones state) (:mode state) (:animation state) (when-not (:playing state) (:time state))]]
+        inspector-token [doc preview-attachment (:tree-selection state) (:selected-attachment state) (:selected-kind state) (:selected state) (:vertex state) (:vertices state) (:weight-bone state) (:weight-bones state) (:weight-picked-bones state) (:mesh-mode state) (:brush-mode state) (:auto-key state) (:weight-clipboard state) (:rigging-panel state) (:binding state) (:locked-bones state) (:mode state) (:animation state) (when-not (:playing state) (:time state))]]
     (when (and (nil? (:drag state)) (not= doc (:compatibility-document state)))
       (let [issues (coll/into-> (project/documents doc) [] (mapcat #(animation-io/export-compatibility (:document %))))]
         (swap! (:state context) assoc :export-compatibility issues :compatibility-document doc)
@@ -4393,12 +4961,13 @@
                                (long (inc (:track frame 0))) (double (:time frame)) (:name frame) (:int frame) (:float frame) (:string frame)))
                      (reverse (:event-log @(:state context)))))
       (swap! (:state context) assoc :displayed-event-log (:event-log @(:state context))))
-    (when (and (or doc-changed animation-changed (not= doc (:tree-document state))) (nil? (:drag state)))
+    (when (and (or doc-changed animation-changed (not= doc (:tree-document state))
+                   (not= tree-order (:tree-draw-order state))) (nil? (:drag state)))
       (let [structure (tree-structure context doc)]
         (when (not= structure (:tree-structure state))
           (refresh-tree! context doc)
           (swap! (:state context) assoc :tree-structure structure :tree-selection-token nil)))
-      (swap! (:state context) assoc :tree-document doc)
+      (swap! (:state context) assoc :tree-document doc :tree-draw-order tree-order)
       (let [^ComboBox combo (:animation-choice context) ids (mapv :id (:animations doc))]
         (swap! (:state context) assoc :refreshing true)
         (.setAll (.getItems combo) ^java.util.Collection ids)
@@ -4414,29 +4983,7 @@
       (.setText ^TextField (:clip-name-field context) (or (:id animation) "")))
     (.setDisable ^VBox (:inspector context)
                  (and (= "animate" (:mode state)) (boolean (or (:mixer-enabled state) (:mix-enabled state) (:mix-transition state)))))
-    (let [state @(:state context)
-          token (select-keys state [:selected-kind :selected :selected-bones :selected-slots :selected-attachment :tree-selection])]
-      (when (not= token (:tree-selection-token state))
-        (let [kind (:selected-kind state)
-              items (if-let [selection (:tree-selection state)]
-                      selection
-                      (if-let [attachment (:selected-attachment state)]
-                        [[:attachment attachment]]
-                        (if (#{:bone :slot} kind)
-                          (into (mapv #(vector :bone %) (:selected-bones state))
-                                (mapv #(vector :slot %) (:selected-slots state)))
-                          [[kind (:selected state)]])))
-              tree ^TreeView (:tree context)
-              model (.getSelectionModel tree)]
-          (swap! (:state context) assoc :refreshing true)
-          (.clearSelection model)
-          (doseq [[kind id] items :let [item ^TreeItem (get (:tree-items state) [kind id])] :when item]
-            (loop [parent (.getParent item)]
-              (when parent (.setExpanded parent true) (recur (.getParent parent))))
-            (.select model item))
-          (when-let [item (get (:tree-items state) (if-let [attachment (:selected-attachment state)] [:attachment attachment] [kind (:selected state)]))]
-            (.scrollTo tree (.getRow tree item)))
-          (swap! (:state context) assoc :refreshing false :tree-selection-token token))))
+    (refresh-tree-selection! context)
     (when (and (not= inspector-token (:inspector-token state)) (nil? (:drag state))
                ;; During continuous seeking, rebuild on the first stationary
                ;; frame. Selection and attachment edits remain immediate.
@@ -4489,7 +5036,7 @@
                 (.setText field text)
                 (reset! (ui/user-data field ::last-number-text) text)))))))
     (when (:group-keys context)
-      (let [baseline (g/node-value (:resource-node context) :document)
+      (let [baseline (baseline-document context)
             state @(:state context)
             bone (selected-bone context doc)
             current (entity (data/sample-pose doc (:id animation) (:time state)) (:id bone))
@@ -4514,7 +5061,7 @@
     (when-let [control (:auto-key-button context)]
       (.setSelected ^ToggleButton control (boolean (:auto-key @(:state context)))))
     (when-let [control (:key-edited-button context)]
-      (let [pending (tools/pending-document @(:state context) (g/node-value (:resource-node context) :document))]
+      (let [pending (tools/pending-document @(:state context) (baseline-document context))]
         (.setDisable ^Button control (nil? pending))
         (.setStyle ^Button control (if pending "-fx-text-fill: #eda151;" ""))))
     (doseq [^ToggleButton control (:tool-buttons context)]
@@ -4548,10 +5095,15 @@
     (.setText ^Label (:time-label context) (format "%.3f s" (double (:time @(:state context)))))
     (.setText ^Button (:play-button context) (tr context (if (:playing @(:state context)) "pause" "play")))
     (let [state @(:state context)
-          token [doc (select-keys state [:selected-kind :selected :selected-bones :selected-slots :vertex :vertices :mesh-pivot :selection-box :bone-selection-box :slot-selection-box :pointer :brush-mode :brush-radius :weight-bone :weight-bones :weight-pies :weight-overlay :weight-selected-only :binding :tool :coordinate-space :mode :time :zoom :pan-x :pan-y :show-bones :show-images :show-names :animation :reference-image :reference-opacity :ghosting :show-workspace-peers :playing :mixer-enabled :mixer-state :mix-state :mix-enabled :mix-overlay :mix-alpha :mix-transition :preview-time])
+          token [doc (select-keys state [:selected-kind :selected :selected-bones :selected-slots :vertex :vertices :mesh-edge :mesh-pivot :selection-box :bone-selection-box :slot-selection-box :pointer :brush-mode :brush-radius :weight-bone :weight-bones :weight-pies :weight-overlay :weight-selected-only :binding :tool :coordinate-space :mode :time :zoom :pan-x :pan-y :show-bones :show-images :show-names :hidden-bones :hidden-slots :animation :reference-image :reference-opacity :ghosting :show-workspace-peers :playing :mixer-enabled :mixer-state :mix-state :mix-enabled :mix-overlay :mix-alpha :mix-transition :preview-time])
                  (.getWidth ^Canvas (:canvas context)) (.getHeight ^Canvas (:canvas context))]
           timeline-token [doc (select-keys state [:selected-kind :selected :selected-bones :selected-slots :animation :time :timeline-pan :timeline-zoom :selected-key :selected-keys :key-selection-box :physics-scope])
-                          (.getWidth ^Canvas (:timeline context)) (.getHeight ^Canvas (:timeline context))]]
+                          (.getWidth ^Canvas (:timeline context)) (.getHeight ^Canvas (:timeline context))]
+          tree-visual-token [(:active-skin doc) (:animation state) (:hidden-bones state) (:hidden-slots state) (:mode state)
+                             (mapv #(get-in % [:attachment :name]) (:slots (sampled-slots context doc)))]]
+      (when (not= tree-visual-token (:tree-visual-token state))
+        (.refresh ^TreeView (:tree context))
+        (swap! (:state context) assoc :tree-visual-token tree-visual-token))
       (when (not= token (:draw-token state))
         (draw! context)
         (swap! (:state context) assoc :draw-token token))
@@ -4559,6 +5111,10 @@
         (draw-timeline! context)
         (swap! (:state context) assoc :timeline-token timeline-token)))
     (swap! (:state context) assoc :last-document doc :last-animation (:id animation) :inspector-sample-time (:time @(:state context)))))
+
+(defn- refresh! [context elapsed]
+  (when (synchronize-resource! context)
+    (refresh-resource! context elapsed)))
 
 (g/defnode SkeletalAnimationView
   (inherits view/WorkbenchView)
@@ -4648,7 +5204,7 @@
                       context
                       (fn export-runtime-assets []
                         (let [result (animation-io/export-project!
-                                       (g/node-value (:resource-node context) :document)
+                                       (baseline-document context)
                                        (:project-root context) target-dir)
                               paths (coll/into-> (into (:files result) (:texture-files result)) #{}
                                       (map #(resource/file->proj-path (:project-root context) %)))]
@@ -4658,20 +5214,518 @@
                            (when (pos? (count (:warnings result)))
                              (str " · " (coll/join-to-string " · " (:warnings result))))))))
 
-(defn install-tree-cells! [^TreeView tree]
-  (.setCellFactory tree
-                   (reify javafx.util.Callback
-                     (call [_ _]
-                       (proxy [javafx.scene.control.TreeCell] []
-                         (updateItem [item empty-cell]
-                           (proxy-super updateItem item empty-cell)
-                           (.setId ^javafx.scene.control.TreeCell this
-                                   (when-not empty-cell (str "skeletal-tree-" (name (:kind item)) "-" (when (:draw-order item) "order-") (:id item))))
-                           (.setText ^javafx.scene.control.TreeCell this (when-not empty-cell (or (:label item) (:id item))))
-                           (.setTooltip ^javafx.scene.control.TreeCell this (when-not empty-cell (Tooltip. (:id item))))
-                           (.setGraphic ^javafx.scene.control.TreeCell this
-                                        (when-not empty-cell (doto (authoring-icon (if (= :attachment (:kind item)) (keyword (:type item)) (:kind item)))
-                                                               (.setStyle (str "-fx-stroke: " (case (:kind item) :slot "#c2c3c5" :attachment "#8bd8e2" :bone "#cecece" :animation "#a3ca71" "#b9b5cc") ";")))))))))))
+(defn- draw-order-row [context id]
+  (let [order (mapv :id (:slots (sampled-slots context (document context))))
+        index (.indexOf ^java.util.List order id)
+        title (doto (Label. id) (.setMinWidth 0.0) (.setMaxWidth Double/MAX_VALUE))
+        buttons (mapv (fn order-arrow [[suffix title icon-kind delta]]
+                        (doto (Button. "")
+                          (.setId (str "skeletal-tree-order-" suffix "-" id))
+                          (.setContentDisplay ContentDisplay/GRAPHIC_ONLY)
+                          (.setGraphic (doto (properties/icon icon-kind) (.setScaleX 0.8) (.setScaleY 0.8)))
+                          (.setTooltip (Tooltip. (tr context title)))
+                          (.setAccessibleText (tr context title))
+                          (.setFocusTraversable false)
+                          (ui/add-style! "tree-order-button")
+                          (.setDisable (not (< -1 (+ index delta) (count order))))
+                          (.setOnAction (ui/event-handler event
+                                          (move-draw-order! context id delta)
+                                          (.consume event)))))
+                      [["up" "move-up" :move-up -1]
+                       ["down" "move-down" :move-down 1]])
+        box (row (into [(properties/icon :slot) title] buttons))]
+    (HBox/setHgrow title Priority/ALWAYS)
+    (.setSpacing box 4.0)
+    box))
+
+(defn- tree-icon-kind [item active]
+  (case (:kind item)
+    :root :tree-skeleton
+    :bone :bone
+    :slot :slot
+    :attachment (case (:type item)
+                  "mesh" :mesh
+                  "linkedmesh" :linkedmesh
+                  "path" :path
+                  "clipping" :clipping
+                  "boundingbox" :boundingbox
+                  :region)
+    :ik :ik
+    :transform :transform
+    :path :path
+    :physics :physics
+    :skin (if active :skin :skin-inactive)
+    :animation :tree-animations
+    :event :event
+    :group (case (:group-kind item)
+             :constraints :tree-constraints
+             :draw-order :tree-draw-order
+             :events :tree-events
+             :animations :tree-animations
+             :skins :tree-skins
+             :tree-group)
+    :tree-group))
+
+(defn- tree-dot-button [active fill-hex tooltip-text on-click]
+  (let [dot (doto (Circle. 3.4)
+              (.setFill (if active (Color/web fill-hex) Color/TRANSPARENT))
+              (.setStroke (Color/web (if active fill-hex "#666c76")))
+              (.setStrokeWidth 1.25))]
+    (doto (Button.)
+      (.setFocusTraversable false)
+      (.setContentDisplay ContentDisplay/GRAPHIC_ONLY)
+      (.setGraphic dot)
+      (.setTooltip (Tooltip. tooltip-text))
+      (ui/add-style! "tree-dot-button")
+      (.setOnAction (ui/event-handler event
+                      (on-click)
+                      (.consume event))))))
+
+(defn- install-tree-drag! [context]
+  (let [^TreeView tree (:tree context)
+        gesture (atom nil)
+        clear-marker! (fn clear-marker []
+                        (when-let [^Node cell (:cell @gesture)]
+                          (.setStyle cell "")
+                          (.remove (.getStyleClass cell) "tree-drop-target")))
+        hit-cell (fn hit-cell [^MouseEvent event pred]
+                   (coll/first-where
+                     (fn contains-pointer [^javafx.scene.control.TreeCell cell]
+                       (let [item (.getItem cell)]
+                         (and item
+                              (pred item)
+                              (.contains (.localToScene cell (.getBoundsInLocal cell))
+                                         (.getSceneX event) (.getSceneY event)))))
+                     (.lookupAll tree ".tree-cell")))]
+    (.setOnMousePressed tree
+                        (ui/event-handler event
+                          (clear-marker!)
+                          (reset! gesture nil)
+                          (when (and (= MouseButton/PRIMARY (.getButton ^MouseEvent event))
+                                     (not (.isShortcutDown ^MouseEvent event))
+                                     (not (.isShiftDown ^MouseEvent event))
+                                     (not (:binding @(:state context)))
+                                     (not (loop [node (.getTarget event)]
+                                            (cond (instance? javafx.scene.control.ButtonBase node) true
+                                                  (instance? javafx.scene.control.TreeCell node) false
+                                                  (instance? Node node) (recur (.getParent ^Node node))
+                                                  :else false))))
+                            (when-let [^javafx.scene.control.TreeCell cell
+                                       (hit-cell event (fn draggable? [item]
+                                                         (or (:draw-order item)
+                                                             (and (= "setup" (:mode @(:state context)))
+                                                                  (contains? #{:bone :slot} (:kind item))))))]
+                              (let [item (.getItem cell)]
+                                (reset! gesture {:mode (if (:draw-order item) :draw-order (:kind item))
+                                                 :id (:id item)
+                                                 :x (.getSceneX ^MouseEvent event)
+                                                 :y (.getSceneY ^MouseEvent event)}))))))
+    (.setOnMouseDragged tree
+                        (ui/event-handler event
+                          (when-let [{:keys [mode id x y]} @gesture]
+                            (when (> (Math/hypot (- (.getSceneX ^MouseEvent event) x) (- (.getSceneY ^MouseEvent event) y)) 4.0)
+                              (clear-marker!)
+                              (swap! gesture dissoc :cell :target :target-kind :after)
+                              (case mode
+                                :draw-order
+                                (when-let [^javafx.scene.control.TreeCell cell (hit-cell event :draw-order)]
+                                  (let [point (.sceneToLocal cell (.getSceneX ^MouseEvent event) (.getSceneY ^MouseEvent event))
+                                        after (> (.getY point) (/ (.getHeight cell) 2.0))]
+                                    (.setStyle cell (str "-fx-border-color: #6eb8f0; -fx-border-width: " (if after "0 0 2 0" "2 0 0 0") ";"))
+                                    (swap! gesture assoc :cell cell :target (:id (.getItem cell)) :after after)))
+
+                                :bone
+                                (when-let [^javafx.scene.control.TreeCell cell
+                                           (hit-cell event (fn valid-bone-target? [item]
+                                                             (or (= :root (:kind item))
+                                                                 (and (= :bone (:kind item)) (not= id (:id item))))))]
+                                  (let [target-item (.getItem cell)]
+                                    (ui/add-style! cell "tree-drop-target")
+                                    (swap! gesture assoc :cell cell :target-kind (:kind target-item)
+                                           :target (when (= :bone (:kind target-item)) (:id target-item)))))
+
+                                :slot
+                                (when-let [^javafx.scene.control.TreeCell cell
+                                           (hit-cell event (fn valid-slot-target? [item] (= :bone (:kind item))))]
+                                  (ui/add-style! cell "tree-drop-target")
+                                  (swap! gesture assoc :cell cell :target-kind :bone :target (:id (.getItem cell))))
+
+                                nil)
+                              (.consume event)))))
+    (.setOnMouseReleased tree
+                         (ui/event-handler event
+                           (let [{:keys [mode id target target-kind after]} @gesture]
+                             (clear-marker!)
+                             (reset! gesture nil)
+                             (case mode
+                               :draw-order
+                               (when target
+                                 (place-draw-order! context id target after)
+                                 (.consume event))
+
+                               :bone
+                               (when target-kind
+                                 (reparent-bone! context id target)
+                                 (.consume event))
+
+                               :slot
+                               (when target
+                                 (move-slot-to-bone! context id target)
+                                 (.consume event))
+
+                               nil))))))
+
+(defn- tree-context-menu [context item]
+  (let [menu (ContextMenu.)
+        setup (= "setup" (:mode @(:state context)))
+        add-item! (fn add-menu-item [title icon-kind enabled action]
+                    (let [mi (doto (MenuItem. (tr context title))
+                               (.setGraphic (properties/icon icon-kind))
+                               (.setDisable (not enabled))
+                               (.setOnAction (ui/event-handler _ (action))))]
+                      (.add (.getItems menu) mi)))]
+    (case (:kind item)
+      :bone
+      (do (add-item! "add-bone" :bone-add setup
+                     #(setup-change! context
+                                     (fn [d]
+                                       (let [id (unique-id (:bones d) "bone")]
+                                         (set-selection! context :bone id)
+                                         (data/add-bone d {:id id :parent (:id item) :x (double (or (:length (entity (:bones d) (:id item))) 0.0)) :length 80.0})))))
+          (add-item! "attach-image" :image-add setup #(do (set-selection! context :bone (:id item)) (attach-image! context)))
+          (add-item! "add-ik" :ik-add setup #(do (set-selection! context :bone (:id item)) (add-ik! context)))
+          (add-item! "add-transform" :transform setup #(do (set-selection! context :bone (:id item)) (add-transform! context)))
+          (add-item! "add-path" :path-add setup #(do (set-selection! context :bone (:id item)) (add-path! context)))
+          (add-item! "add-physics" :physics setup #(do (set-selection! context :bone (:id item)) (add-physics! context)))
+          (add-item! "tree-toggle-visibility" :use-attachment true #(toggle-bone-visibility! context (:id item)))
+          (add-item! "delete" :delete setup #(do (set-selection! context :bone (:id item)) (delete-selection! context))))
+
+      :slot
+      (do (add-item! "tree-toggle-visibility" :use-attachment true #(toggle-slot-visibility! context (:id item)))
+          (add-item! "weights" :weights true #(do (set-selection! context :slot (:id item))
+                                                  (select-tool! context "weights")
+                                                  (swap! (:state context) assoc :rigging-panel :weights :inspector-token nil)))
+          (add-item! "delete" :delete setup #(do (set-selection! context :slot (:id item)) (delete-selection! context))))
+
+      :attachment
+      (do (add-item! "tree-toggle-attachment" :use-attachment true #(toggle-tree-attachment! context item))
+          (add-item! "delete" :delete setup #(do (select-tree-attachment! context item) (delete-selection! context))))
+
+      :skin
+      (do (add-item! "skin-new" :skin-new setup
+                     #(change! context (fn [d] (attachments/create-skin d (unique-id (mapv (fn [n] {:id n}) (data/skin-names d)) "skin")))))
+          (add-item! "copy-skin" :skin-duplicate setup
+                     #(change! context (fn [d] (data/duplicate-skin (data/select-skin d (:id item)) (unique-id (mapv (fn [n] {:id n}) (data/skin-names d)) (str (:id item) "_copy")))))))
+
+      :animation
+      (do (add-item! "add-animation" :animation-add true
+                     #(change! context (fn [d]
+                                         (let [id (unique-id (:animations d) "animation")]
+                                           (swap! (:state context) assoc :animation id :time 0.0)
+                                           (data/add-animation d {:id id :duration 1.0 :tracks []})))))
+          (add-item! "copy-animation" :copy true
+                     #(change! context (fn [d]
+                                         (let [id (unique-id (:animations d) "copy")]
+                                           (swap! (:state context) assoc :animation id)
+                                           (data/copy-animation d (:id item) id)))))
+          (add-item! "remove-animation" :delete (> (count (:animations (document context))) 1)
+                     #(change! context (fn [d] (data/remove-animation d (:id item))))))
+
+      :event
+      (do (add-item! "event-key" :event-add true
+                     #(change! context (fn [d]
+                                         (let [d (ensure-animation d)]
+                                           (events/set-keyframe d (:id (animation context d))
+                                                                {:name (:id item) :time (:time @(:state context) 0.0)})))))
+          (add-item! "delete" :delete setup #(do (set-selection! context :event (:id item)) (delete-selection! context))))
+
+      :group
+      (case (:group-kind item)
+        :animations (add-item! "add-animation" :animation-add true
+                               #(change! context (fn [d]
+                                                   (let [id (unique-id (:animations d) "animation")]
+                                                     (swap! (:state context) assoc :animation id :time 0.0)
+                                                     (data/add-animation d {:id id :duration 1.0 :tracks []})))))
+        :skins (add-item! "skin-new" :skin-new setup
+                          #(change! context (fn [d] (attachments/create-skin d (unique-id (mapv (fn [n] {:id n}) (data/skin-names d)) "skin")))))
+        :events (add-item! "add-event" :event-add true
+                           #(change! context (fn [d]
+                                               (let [name (unique-id (mapv (fn [e] {:id (:name e)}) (events/definitions d)) "event")]
+                                                 (set-selection! context :event name)
+                                                 (events/add-definition d {:name name :int 0 :float 0.0 :string ""})))))
+        nil)
+
+      nil)
+    (when (pos? (.size (.getItems menu))) menu)))
+
+(defn install-tree-cells! [context]
+  (let [^TreeView tree (:tree context)]
+    (.setFixedCellSize tree 24.0)
+    (.setCellFactory tree
+                     (reify javafx.util.Callback
+                       (call [_ _]
+                         (let [cell (proxy [javafx.scene.control.TreeCell] []
+                                      (updateItem [item empty-cell]
+                                        (proxy-super updateItem item empty-cell)
+                                        (.setStyle ^Node this "")
+                                        (.removeAll (.getStyleClass ^Node this) ^"[Ljava.lang.String;" (into-array String ["tree-cell-group" "tree-cell-dimmed" "tree-drop-target"]))
+                                        (.setId ^javafx.scene.control.TreeCell this
+                                                (when-not empty-cell (str "skeletal-tree-" (name (:kind item)) "-" (when (:draw-order item) "order-") (:id item))))
+                                        (.setText ^javafx.scene.control.TreeCell this
+                                                  (when-not (or empty-cell (:draw-order item)) (or (:label item) (:id item))))
+                                        (.setTooltip ^javafx.scene.control.TreeCell this
+                                                     (when-not empty-cell (Tooltip. (str (:id item)))))
+                                        (.setContextMenu ^javafx.scene.control.TreeCell this
+                                                         (when-not empty-cell (tree-context-menu context item)))
+                                        (.setGraphic ^javafx.scene.control.TreeCell this
+                                                     (when-not empty-cell
+                                                       (if (:draw-order item)
+                                                         (let [box (draw-order-row context (:id item))]
+                                                           (.bind (.prefWidthProperty box)
+                                                                  (.subtract (.widthProperty ^javafx.scene.control.TreeCell this)
+                                                                             (+ 24.0 (* 18.0 (inc (.getTreeItemLevel tree (.getTreeItem ^javafx.scene.control.TreeCell this)))))))
+                                                           box)
+                                                         (let [state @(:state context)
+                                                               doc (document context)
+                                                               hidden-bones (hidden-bone-ids doc (:hidden-bones state))
+                                                               hidden-slots (or (:hidden-slots state) #{})
+                                                               sampled (sampled-slots context doc)
+                                                               kind (:kind item)
+                                                               id (:id item)
+                                                               active-dot
+                                                               (case kind
+                                                                 :bone
+                                                                 (let [visible (not (contains? hidden-bones id))]
+                                                                   {:active visible :dimmed (not visible)
+                                                                    :node (tree-dot-button visible "#c5d1ab" (tr context "tree-toggle-visibility")
+                                                                                           #(toggle-bone-visibility! context id))})
+                                                                 :slot
+                                                                 (let [slot-data (entity (:slots sampled) id)
+                                                                       visible (and (not (contains? hidden-slots id))
+                                                                                    (not (contains? hidden-bones (:bone slot-data)))
+                                                                                    (some? (:attachment slot-data)))]
+                                                                   {:active visible :dimmed (not visible)
+                                                                    :node (tree-dot-button visible "#7cd0de" (tr context "tree-toggle-visibility")
+                                                                                           #(toggle-slot-visibility! context id))})
+                                                                 :attachment
+                                                                 (let [slot-data (entity (:slots sampled) (:slot item))
+                                                                       active (and (:attachment slot-data)
+                                                                                   (= id (get-in slot-data [:attachment :name] (:slot item))))]
+                                                                   {:active active :dimmed (not active)
+                                                                    :node (tree-dot-button active "#6eb8f0" (tr context "tree-toggle-attachment")
+                                                                                           #(toggle-tree-attachment! context item))})
+                                                                 :skin
+                                                                 (let [active (= (get doc :active-skin "default") id)]
+                                                                   {:active active :dimmed (not active)
+                                                                    :node (tree-dot-button active "#7ecbd9" (tr context "active-skin")
+                                                                                           #(do (change! context (fn [d] (data/select-skin d id)))
+                                                                                                (swap! (:state context) assoc :rigging-panel :skins :inspector-token nil)))})
+                                                                 :animation
+                                                                 (let [active (= (:animation state) id)]
+                                                                   {:active active :dimmed (not active)
+                                                                    :node (tree-dot-button active "#95d17d" (tr context "animations")
+                                                                                           #(swap! (:state context) assoc :animation id :time 0.0 :preview-time 0.0 :mix-transition nil :mixer-enabled false :mixer-state nil :mixer-sample nil :playing false :selected-key nil :selected-keys #{}))})
+                                                                 nil)
+                                                               icon (properties/icon (tree-icon-kind item (if active-dot (:active active-dot) true)))]
+                                                           (when (contains? #{:group :root} kind)
+                                                             (ui/add-style! ^Node this "tree-cell-group"))
+                                                           (when (:dimmed active-dot)
+                                                             (ui/add-style! ^Node this "tree-cell-dimmed"))
+                                                           (if-let [dot (:node active-dot)]
+                                                             (doto (HBox. 3.0)
+                                                               (.setAlignment Pos/CENTER_LEFT)
+                                                               (-> .getChildren (.addAll ^"[Ljavafx.scene.Node;" (into-array Node [dot icon]))))
+                                                             icon)))))))]
+                           (.addEventFilter cell MouseEvent/MOUSE_CLICKED
+                             (ui/event-handler event
+                               (when (and (= MouseButton/PRIMARY (.getButton ^MouseEvent event))
+                                          (= 2 (.getClickCount ^MouseEvent event))
+                                          (not (loop [node (.getTarget event)]
+                                                 (cond (instance? javafx.scene.control.ButtonBase node) true
+                                                       (instance? javafx.scene.control.TreeCell node) false
+                                                       (instance? Node node) (recur (.getParent ^Node node))
+                                                       :else false))))
+                                 (when-let [item (.getItem ^javafx.scene.control.TreeCell cell)]
+                                   (case (:kind item)
+                                     :attachment (do (toggle-tree-attachment! context item) (.consume event))
+                                     :skin (do (change! context #(data/select-skin % (:id item)))
+                                               (swap! (:state context) assoc :rigging-panel :skins :inspector-token nil)
+                                               (.consume event))
+                                     :animation (do (swap! (:state context) assoc :animation (:id item) :time 0.0 :preview-time 0.0 :playing false)
+                                                    (.consume event))
+                                     nil)))))
+                           cell))))
+    (install-tree-drag! context)))
+
+(defn- build-hierarchy-pane [context-fn context-base state ^TreeView tree ^TextField search]
+  (let [title (doto (Label. (tr context-base "hierarchy"))
+                (.setMinWidth 0.0)
+                (.setMaxWidth Double/MAX_VALUE))
+        filter-btn (doto (identify! (Button.) "tree-filter")
+                     (.setFocusTraversable false)
+                     (.setContentDisplay ContentDisplay/GRAPHIC_ONLY)
+                     (.setGraphic (properties/icon :filter))
+                     (.setTooltip (Tooltip. (tr context-base "tree-filter")))
+                     (.setAccessibleText (tr context-base "tree-filter")))
+        refresh-filter-btn! (fn refresh-filter-btn []
+                              (let [active (boolean (seq (:tree-filters @state)))]
+                                (.setGraphic filter-btn (properties/icon (if active :filter-active :filter)))
+                                (if active
+                                  (when-not (.contains (.getStyleClass filter-btn) "tree-filter-active")
+                                    (.add (.getStyleClass filter-btn) "tree-filter-active"))
+                                  (.remove (.getStyleClass filter-btn) "tree-filter-active"))))
+        _ (refresh-filter-btn!)
+        filter-menu (ContextMenu.)
+        _ (.setOnAction filter-btn
+                        (ui/event-handler _
+                          (.clear (.getItems filter-menu))
+                          (let [hidden (or (:tree-filters @state) #{})]
+                            (doseq [[k label-key] [[:slots "slots"]
+                                                   [:attachments "attachments"]
+                                                   [:constraints "constraints"]
+                                                   [:draw-order "draw-order"]
+                                                   [:events "events"]
+                                                   [:animations "animations"]
+                                                   [:skins "skins"]]]
+                              (let [item (doto (CheckMenuItem. (tr context-base label-key))
+                                           (.setSelected (not (contains? hidden k))))]
+                                (.setOnAction item
+                                              (ui/event-handler event
+                                                (let [show (.isSelected ^CheckMenuItem (.getSource event))]
+                                                  (swap! state update :tree-filters
+                                                         (fn update-filters [current]
+                                                           (let [current (or current #{})]
+                                                             ((if show disj conj) current k))))
+                                                  (refresh-filter-btn!)
+                                                  (refresh-tree! (context-fn) (document (context-fn))))))
+                                (.add (.getItems filter-menu) item)))
+                            (.add (.getItems filter-menu) (SeparatorMenuItem.))
+                            (let [reset-item (doto (MenuItem. (tr context-base "tree-filter-reset"))
+                                               (.setDisable (empty? hidden))
+                                               (.setOnAction (ui/event-handler _
+                                                               (swap! state assoc :tree-filters #{})
+                                                               (refresh-filter-btn!)
+                                                               (refresh-tree! (context-fn) (document (context-fn))))))]
+                              (.add (.getItems filter-menu) reset-item)))
+                          (.show filter-menu filter-btn Side/BOTTOM 0.0 2.0)))
+        expand-btn (doto (identify! (Button.) "tree-expand")
+                     (.setFocusTraversable false)
+                     (.setContentDisplay ContentDisplay/GRAPHIC_ONLY)
+                     (.setGraphic (properties/icon :expand-all))
+                     (.setTooltip (Tooltip. (tr context-base "tree-expand-all")))
+                     (.setAccessibleText (tr context-base "tree-expand-all"))
+                     (.setOnAction (ui/event-handler _ (set-tree-expanded! tree true))))
+        collapse-btn (doto (identify! (Button.) "tree-collapse")
+                       (.setFocusTraversable false)
+                       (.setContentDisplay ContentDisplay/GRAPHIC_ONLY)
+                       (.setGraphic (properties/icon :collapse-all))
+                       (.setTooltip (Tooltip. (tr context-base "tree-collapse-all")))
+                       (.setAccessibleText (tr context-base "tree-collapse-all"))
+                       (.setOnAction (ui/event-handler _ (set-tree-expanded! tree false))))
+        lock-btn (doto (identify! (ToggleButton.) "tree-lock")
+                   (.setFocusTraversable false)
+                   (.setSelected (boolean (:tree-locked @state)))
+                   (.setContentDisplay ContentDisplay/GRAPHIC_ONLY)
+                   (.setGraphic (properties/icon (if (:tree-locked @state) :lock-closed :lock-open)))
+                   (.setTooltip (Tooltip. (tr context-base "tree-lock")))
+                   (.setAccessibleText (tr context-base "tree-lock"))
+                   (.setOnAction (ui/event-handler event
+                                   (let [locked (.isSelected ^ToggleButton (.getSource event))]
+                                     (.setGraphic ^ToggleButton (.getSource event) (properties/icon (if locked :lock-closed :lock-open)))
+                                     (swap! state assoc :tree-locked locked)))))
+        heading (doto (row [(properties/icon :tree-hierarchy) title filter-btn expand-btn collapse-btn lock-btn])
+                  (ui/add-style! "tree-heading"))
+        clear-btn (doto (identify! (Button.) "tree-search-clear")
+                    (.setFocusTraversable false)
+                    (.setContentDisplay ContentDisplay/GRAPHIC_ONLY)
+                    (.setGraphic (doto (properties/icon :clear) (.setScaleX 0.78) (.setScaleY 0.78)))
+                    (.setTooltip (Tooltip. (tr context-base "tree-clear-search")))
+                    (.setAccessibleText (tr context-base "tree-clear-search"))
+                    (.setVisible false)
+                    (.setManaged false)
+                    (.setOnAction (ui/event-handler _ (.setText search ""))))
+        search-box (doto (row [(doto (properties/icon :search) (.setScaleX 0.88) (.setScaleY 0.88)) search clear-btn])
+                     (ui/add-style! "tree-search-box"))
+        search-row (doto (VBox. (into-array Node [search-box]))
+                     (ui/add-style! "tree-search-row"))
+        new-bone (properties/icon-button!
+                   (button context-base "tree-new-bone" "add-bone"
+                           #(setup-change! (context-fn)
+                                           (fn [d]
+                                             (let [bone (or (selected-bone (context-fn) d) (first (:bones d)))
+                                                   id (unique-id (:bones d) "bone")]
+                                               (set-selection! (context-fn) :bone id)
+                                               (data/add-bone d {:id id :parent (:id bone) :x (double (or (:length bone) 0.0)) :length 80.0})))))
+                   :bone-add)
+        attach-image (properties/icon-button!
+                       (button context-base "tree-attach-image" "attach-image" #(attach-image! (context-fn)))
+                       :image-add)
+        new-constraint (doto (identify! (MenuButton.) "tree-new-constraint")
+                         (.setFocusTraversable false)
+                         (.setContentDisplay ContentDisplay/GRAPHIC_ONLY)
+                         (.setGraphic (properties/icon :ik-add))
+                         (.setTooltip (Tooltip. (tr context-base "tree-new-constraint")))
+                         (.setAccessibleText (tr context-base "tree-new-constraint"))
+                         (ui/add-style! "tree-footer-menu"))
+        _ (doseq [[title-key icon-kind action] [["add-ik" :ik #(add-ik! (context-fn))]
+                                                ["add-transform" :transform #(add-transform! (context-fn))]
+                                                ["add-path" :path #(add-path! (context-fn))]
+                                                ["add-physics" :physics #(add-physics! (context-fn))]]]
+            (.add (.getItems new-constraint)
+                  (doto (MenuItem. (tr context-base title-key))
+                    (.setGraphic (properties/icon icon-kind))
+                    (.setOnAction (ui/event-handler _ (action))))))
+        new-event (properties/icon-button!
+                    (button context-base "tree-new-event" "add-event"
+                            (fn add-event []
+                              (change! (context-fn)
+                                       (fn [doc]
+                                         (let [name (unique-id (mapv #(assoc % :id (:name %)) (events/definitions doc)) "event")]
+                                           (set-selection! (context-fn) :event name)
+                                           (events/add-definition doc {:name name :int 0 :float 0.0 :string ""}))))))
+                    :event-add)
+        new-animation (properties/icon-button!
+                        (button context-base "tree-new-animation" "add-animation"
+                                #(change! (context-fn)
+                                          (fn [d]
+                                            (let [id (unique-id (:animations d) "animation")]
+                                              (swap! state assoc :animation id :time 0.0)
+                                              (data/add-animation d {:id id :duration 1.0 :tracks []})))))
+                        :animation-add)
+        delete-btn (doto (properties/icon-button!
+                           (button context-base "tree-delete" "delete" #(delete-selection! (context-fn)))
+                           :delete)
+                     (ui/add-style! "inspector-icon-danger"))
+        footer-spacer (Region.)
+        footer (doto (row [(properties/icon-group [new-bone attach-image new-constraint new-event new-animation])
+                           footer-spacer
+                           (properties/icon-group [delete-btn])])
+                 (ui/add-style! "tree-footer-bar"))
+        pane (doto (identify! (column [heading search-row tree footer]) "hierarchy-pane")
+               (.setSpacing 0.0)
+               (.setMinHeight 0.0)
+               (-> .getStylesheets (.add (or (when-let [root (:root context-base)] (ui/user-data root ::inspector-stylesheet))
+                                             (str (io/resource "skeletal-animation-inspector.css"))))))]
+    (HBox/setHgrow title Priority/ALWAYS)
+    (HBox/setHgrow search Priority/ALWAYS)
+    (HBox/setHgrow footer-spacer Priority/ALWAYS)
+    (.addListener (.focusedProperty search)
+                  (reify ChangeListener
+                    (changed [_ _ _ focused]
+                      (if focused
+                        (when-not (.contains (.getStyleClass search-box) "tree-search-focused")
+                          (.add (.getStyleClass search-box) "tree-search-focused"))
+                        (.remove (.getStyleClass search-box) "tree-search-focused")))))
+    (.addListener (.textProperty search)
+                  (reify ChangeListener
+                    (changed [_ _ _ value]
+                      (let [has-text (not (string/blank? value))]
+                        (.setVisible clear-btn has-text)
+                        (.setManaged clear-btn has-text))
+                      (swap! state assoc :tree-search value)
+                      (refresh-tree! (context-fn) (document (context-fn))))))
+    {:pane pane
+     :setup-controls [new-bone attach-image new-constraint delete-btn]}))
 
 (defn- make-view [^AnchorPane parent resource-node {:keys [workspace project localization ^Tab tab]}]
   (let [doc (g/node-value resource-node :document)
@@ -4816,8 +5870,8 @@
                                                       (set-selection! (context) :event name)
                                                       (events/add-definition doc {:name name :int 0 :float 0.0 :string ""}))))))])
         search (doto (identify! (TextField.) "tree-search") (.setPromptText (tr context-base "search-hierarchy")))
-        left (doto (identify! (column [(label (tr context-base "hierarchy")) search tree]) "hierarchy-pane")
-               (.setMinHeight 0.0))
+        hierarchy (build-hierarchy-pane context context-base state tree search)
+        left ^VBox (:pane hierarchy)
         right (doto (identify! (ScrollPane. inspector) "inspector-scroll") (.setFitToWidth true)
                     (.setHbarPolicy ScrollPane$ScrollBarPolicy/NEVER) (.setMinWidth 0.0))
         side (doto (VBox. 2.0) (.setMinHeight 0.0))
@@ -5098,7 +6152,7 @@
                                  :let [scroll ^ScrollPane (.getContent item)]]
                            (.setPrefViewportHeight scroll (min 420.0 (max 180.0 (- (.getHeight (.getScene root)) 110.0)))))))))
     (.add (.getItems view-menu) (settings-menu-item view-tools 400.0))
-    (ui/user-data! root ::setup-controls [hierarchy-tools constraint-tools])
+    (ui/user-data! root ::setup-controls (into [hierarchy-tools constraint-tools] (:setup-controls hierarchy)))
     (.add (.getItems hierarchy-menu) (settings-menu-item (column [(row [(nth tools 4) (nth tools 6)]) hierarchy-tools constraint-tools]) 440.0))
     (.add (.getItems clip-menu) (settings-menu-item (column [clip-tools (row [key-edited (button context-base "key-shown" "key-shown"
                                                                                                  #(key-properties! (context) (mapv :property (timeline-tracks (context) (document (context))))))])
@@ -5118,11 +6172,6 @@
     (StackPane/setAlignment mode-overlay Pos/TOP_LEFT)
     (StackPane/setMargin mode-overlay (Insets. 6.0))
     (.setPickOnBounds viewport false)
-    (.addListener (.textProperty search)
-                  (reify ChangeListener
-                    (changed [_ _ _ value]
-                      (swap! state assoc :tree-search value)
-                      (refresh-tree! (context) (document (context))))))
     (add-watch state ::selection-history
                (fn [_ _ before after]
                  (let [fields [:selected-kind :selected :selected-bones :selected-slots :selected-attachment :tree-selection]
@@ -5168,7 +6217,7 @@
     (VBox/setVgrow tree Priority/ALWAYS)
     (.setShowRoot tree true)
     (.setSelectionMode (.getSelectionModel tree) SelectionMode/MULTIPLE)
-    (install-tree-cells! tree)
+    (install-tree-cells! (context))
     (.addListener (.selectedItemProperty (.getSelectionModel tree))
                   (reify ChangeListener
                     (changed [_ _ _ item]
@@ -5206,7 +6255,7 @@
     (.setDividerPositions center (double-array [0.60 0.79]))
     ;; The resource dock menu overlays the bottom-right corner of the editor.
     ;; Reserve only footer space so it cannot intercept the toolbar overflow.
-    (.setPadding toolbar (Insets. 2.0)) (.setPadding left (Insets. 3.0)) (.setPadding bottom (Insets. 0.0 20.0 0.0 0.0))
+    (.setPadding toolbar (Insets. 2.0)) (.setPadding bottom (Insets. 0.0 20.0 0.0 0.0))
     (.add (.getChildren side) 0 toolbar)
     (.setBottom root status)
     (.setMinHeight center 200.0)
@@ -5261,6 +6310,8 @@
     (let [dispose (ui/node-timer! root nil "skeletal-animation-editor" #(refresh! (context) %))]
       (ui/on-closed! tab (fn [_] (remove-watch state ::selection-history) (remove-watch state ::cursor) (dispose) ((:dispose! (:audio (context)))) (reset! (:images (context)) {}) (.remove (.getChildren parent) root))))
     (ui/user-data! root ::context (context))
+    (swap! state assoc :view-node view-node :bound-resource-node resource-node)
+    (install-resource-guard! (context))
     view-node))
 
 (defn register-view-types [workspace]

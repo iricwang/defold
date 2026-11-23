@@ -26,9 +26,11 @@
            [javafx.collections FXCollections]
            [javafx.geometry Pos]
            [javafx.scene Node]
-           [javafx.scene.control Button CheckBox ColorPicker ComboBox Label ListView SelectionMode TextArea TextField Tooltip]
-           [javafx.scene.layout HBox VBox]
-           [javafx.scene.paint Color]))
+           [javafx.scene.control Button CheckBox ColorPicker ComboBox Label ListCell ListView SelectionMode TextArea TextField]
+           [javafx.scene.layout HBox Priority Region VBox]
+           [javafx.scene.paint Color]
+           [javafx.scene.shape Circle]
+           [javafx.util Callback]))
 
 (set! *warn-on-reflection* true)
 
@@ -55,7 +57,7 @@
   "Return attachment/color/draw-order controls for the currently selected slot.
   :tr translates suffix keys. :change! takes a document transformation.
   :current-time optionally reads the live playhead when an edit is committed."
-  [{:keys [document animation-id slot-id time current-time tr change! pose-change! sections key-document]}]
+  [{:keys [document animation-id slot-id time current-time tr change! pose-change! sections key-document tree-draw-order]}]
   (let [group (fn group [id expanded nodes] (properties/section (merge {:tr tr} sections) id expanded nodes))
         current-time (or current-time (fn current-playhead-time [] time))
         sample (slots/sample-slots document animation-id time)
@@ -75,7 +77,7 @@
                              (.setValue "rgba"))
         ^ComboBox interpolation (doto ^ComboBox (identify! (ComboBox. (FXCollections/observableArrayList ^objects (into-array String ["linear" "stepped"]))) "slot-key-color-interpolation")
                                   (.setValue "linear"))
-        ^HBox dark-row (row [(Label. (tr "dark-color")) dark-picker])
+        ^HBox dark-row (properties/field-row (tr "dark-color") [dark-picker])
         update-dark! (fn update-dark [type]
                        (let [visible (contains? #{"rgba2" "rgb2"} type)]
                          (.setVisible dark-row visible)
@@ -183,7 +185,8 @@
           up (find-node "slot-draw-order-up")
           down (find-node "slot-draw-order-down")
           opacity (doto ^TextField (identify! (TextField. (format "%.0f%%" (* 100.0 (.getOpacity ^Color (.getValue picker))))) "slot-key-opacity")
-                    (.setPrefColumnCount 4) (.setPrefWidth 70.0) (.setMinWidth 44.0))
+                    (.setPrefColumnCount 4) (.setPrefWidth 54.0) (.setMinWidth 44.0) (.setMaxWidth 62.0)
+                    (ui/add-style! "inspector-compact-number"))
           color-content (find-node "properties-slot-color-animation-content")
           order-content (find-node "properties-draw-order-content")
           ^HBox color-row (row [property picker opacity color-add color-delete])
@@ -209,21 +212,24 @@
       (.addListener (.valueProperty picker)
                     (reify ChangeListener
                       (changed [_ _ _ color] (.setText opacity (format "%.0f%%" (* 100.0 (.getOpacity ^Color color)))))))
-      (doseq [[^Button control glyph] [[up "↑"] [down "↓"]]]
-        (.setTooltip control (Tooltip. (.getText control)))
-        (.setAccessibleText control (.getText control))
-        (.setText control glyph))
+      (properties/icon-button! up :move-up)
+      (properties/icon-button! down :move-down)
       (.setMinWidth property 0.0)
-      (.setPrefWidth property 120.0)
-      (.setMinWidth picker 40.0)
-      (.setPrefWidth picker 44.0)
-      (.setMaxWidth picker 44.0)
+      (.setPrefWidth property 96.0)
+      (.setMaxWidth property Double/MAX_VALUE)
+      (HBox/setHgrow property Priority/ALWAYS)
+      (.setMinWidth picker 38.0)
+      (.setPrefWidth picker 42.0)
+      (.setMaxWidth picker 42.0)
       (.setStyle picker "-fx-color-label-visible: false;")
+      (.setStyle dark-picker "-fx-color-label-visible: false;")
       (.setAll (.getChildren ^VBox color-content) ^"[Ljavafx.scene.Node;" (into-array Node
                                                                                       [color-row dark-row
                                                                                        (properties/field-row (tr "interpolation") [interpolation])]))
       (.setAll (.getChildren ^VBox order-content) ^"[Ljavafx.scene.Node;" (into-array Node
-                                                                                      [(row [up down order-add order-delete]) order-list]))
+                                                                                      (if tree-draw-order
+                                                                                        [(row [order-add order-delete])]
+                                                                                        [(row [(properties/icon-group [up down]) order-add order-delete]) order-list])))
       [(properties/field-row (tr "attachment") [attachment attachment-add attachment-delete])
        (second panels) (nth panels 2)
        (doto (Label. (tr "inspector-key-legend")) (.setWrapText true)
@@ -277,22 +283,81 @@
                                                                                 {:time (current-time) :index (long (number index-field))
                                                                                  :mode (.getValue mode-field) :delay (number delay-field)}))))
         linked-controls (row [parent-field parent-skin inherit-deform])
-        linked-label (Label. (tr "attachment-parent"))
-        end-label (Label. (tr "attachment-end"))
-        raw-controls (group "raw-attachment-data" false [(Label. (tr "attachment-vertices")) vertices])
+        linked-label (doto (Label. (tr "attachment-parent")) (ui/add-style! "inspector-field-label"))
+        end-row (properties/field-row (tr "attachment-end") [end-field])
+        raw-controls (group "raw-attachment-data" false [(doto (Label. (tr "attachment-vertices")) (ui/add-style! "inspector-field-label")) vertices])
         update-type! (fn update-type-controls [type]
                        (doseq [[node visible] [[linked-label (= "linkedmesh" type)]
                                                [linked-controls (= "linkedmesh" type)]
-                                               [end-label (= "clipping" type)]
+                                               [end-row (= "clipping" type)]
                                                [end-field (= "clipping" type)]
                                                [raw-controls (contains? #{"mesh" "path" "boundingbox" "clipping"} type)]]]
                          (.setVisible ^Node node visible)
                          (.setManaged ^Node node visible)))
         ^ComboBox blend-field (doto ^ComboBox (identify! (ComboBox. (FXCollections/observableArrayList ^objects (into-array String ["normal" "additive" "multiply" "screen"]))) "slot-blend")
-                                (.setValue (:blend slot "normal")))]
+                                (.setValue (:blend slot "normal")))
+        use-button (properties/icon-button!
+                     (action-button "attachment-use" (tr "attachment-use")
+                                    (fn select-entry []
+                                      (change! #(attachments/select-setup % slot-id (.getValue picker)))))
+                     :use-attachment)
+        restore-button (doto ^Button (properties/icon-button!
+                                       (action-button "attachment-restore-image" (tr "restore-image")
+                                                      (fn restore-entry [] (change! #(attachments/restore-image % skin slot-id name))))
+                                       :restore-image)
+                         (.setVisible (contains? #{"mesh" "linkedmesh"} (get raw "type")))
+                         (.setManaged (contains? #{"mesh" "linkedmesh"} (get raw "type"))))
+        save-button (properties/icon-button!
+                      (action-button "attachment-save" (tr "attachment-save")
+                                     (fn save-entry []
+                                       (change!
+                                         (fn [document]
+                                           (let [type (.getValue type-field)
+                                                 values (when (contains? #{"mesh" "path" "boundingbox" "clipping"} type)
+                                                          (mapv #(Double/parseDouble %) (coll/into-> (string/split (.getText vertices) #"[\s,]+") [] (remove string/blank?))))
+                                                 base {"type" type "x" (number x) "y" (number y) "rotation" (number rotation)
+                                                       "width" (number width) "height" (number height)}
+                                                 changes (case type
+                                                           "point" base
+                                                           ("clipping" "boundingbox") (cond-> (assoc base "vertices" values "vertexCount" (get raw "vertexCount" (quot (count values) 2)))
+                                                                                        (= "clipping" type) (assoc "end" (.getValue end-field)))
+                                                           "linkedmesh" (assoc base "path" (.getText path-field) "parent" (.getText parent-field)
+                                                                               "skin" (.getText parent-skin) "timelines" (.isSelected inherit-deform))
+                                                           "path" (assoc base "vertices" (if (= "path" (get raw "type")) values [-40 0 0 0 40 90 100 90 140 0 180 0])
+                                                                         "vertexCount" (if (= "path" (get raw "type")) (get raw "vertexCount" (quot (count values) 2)) 6)
+                                                                         "closed" (get raw "closed" false) "constantSpeed" (get raw "constantSpeed" true) "lengths" (get raw "lengths" [200]))
+                                                           "mesh" (merge base {"path" (.getText path-field) "vertices" values
+                                                                               "uvs" (get raw "uvs" [0 1 1 1 1 0 0 0]) "triangles" (get raw "triangles" [0 1 2 0 2 3])})
+                                                           (assoc base "path" (.getText path-field)))]
+                                             (if (and (= "region" type) (contains? #{"mesh" "linkedmesh"} (get raw "type")) (= name (.getText name-field)))
+                                               (attachments/restore-image document skin slot-id name)
+                                               (attachments/put document skin slot-id (.getText name-field) changes)))))))
+                      :save)
+        rename-button (properties/icon-button!
+                        (action-button "attachment-rename-placeholder" (tr "rename-placeholder")
+                                       (fn rename-entry [] (change! #(attachments/rename-placeholder % slot-id name (.getText name-field)))))
+                        :rename)
+        delete-button (doto ^Button (properties/icon-button!
+                                      (action-button "attachment-delete" (tr "delete")
+                                                     (fn delete-entry [] (change! #(attachments/remove-entry % skin slot-id (.getValue picker)))))
+                                      :delete)
+                        (ui/add-style! "inspector-icon-danger"))
+        seq-key-delete (action-button "sequence-delete-key" (tr "delete-key")
+                                      (fn delete-sequence-key []
+                                        (change! #(attachments/remove-sequence-keyframe % animation-id skin slot-id name (current-time)))))
+        seq-key-add (properties/key-button!
+                      (action-button "sequence-key" (tr "key")
+                                     (fn key-sequence []
+                                       (change! #(attachments/set-sequence-keyframe % animation-id skin slot-id name
+                                                                                    {:time (current-time) :index (long (number index-field))
+                                                                                     :mode (.getValue mode-field) :delay (number delay-field)}))))
+                      (and animated (coll/any? #(< (abs (- (double (:time %)) (double time))) 1.0e-6)
+                                               (attachments/sequence-keys document animation-id skin slot-id name)))
+                      seq-key-delete)]
     (.setOnAction mode-field (ui/event-handler _ (preview-sequence!)))
     (.setOnAction ^TextField index-field (ui/event-handler _ (preview-sequence!)))
     (.setOnAction ^TextField delay-field (ui/event-handler _ (preview-sequence!)))
+    (.setOnAction blend-field (ui/event-handler _ (change! #(data/update-slot % slot-id {:blend (.getValue blend-field)}))))
     (properties/translate-choice! type-field tr {"region" "type-region" "mesh" "type-mesh" "linkedmesh" "type-linkedmesh"
                                                  "clipping" "type-clipping" "boundingbox" "type-boundingbox" "path" "type-path" "point" "type-point"})
     (properties/translate-choice! blend-field tr {"normal" "blend-normal" "additive" "blend-additive" "multiply" "blend-multiply" "screen" "blend-screen"})
@@ -302,78 +367,43 @@
                     (changed [_ _ _ value] (update-type! value))))
     (coll/into->
       [(when-not animated
-         (group "slot-blend" true [(properties/field-row "" [blend-field
-                                                             (action-button "slot-blend-apply" (tr "apply")
-                                                                            (fn set-blend [] (change! #(data/update-slot % slot-id {:blend (.getValue blend-field)}))))])]))
+         (group "slot-blend" true
+                [(properties/field-row ""
+                                       [blend-field
+                                        (properties/icon-group
+                                          [(properties/icon-button!
+                                             (action-button "slot-blend-apply" (tr "apply")
+                                                            (fn set-blend [] (change! #(data/update-slot % slot-id {:blend (.getValue blend-field)}))))
+                                             :apply)])])]))
        (when-not animated
          (group "attachment-manager" false
-                [picker
-                 (action-button "attachment-use" (tr "attachment-use")
-                                (fn select-entry []
-                                  (change! #(attachments/select-setup % slot-id (.getValue picker)))))
-                 (doto ^Button (action-button "attachment-restore-image" (tr "restore-image")
-                                              (fn restore-entry [] (change! #(attachments/restore-image % skin slot-id name))))
-                   (.setVisible (contains? #{"mesh" "linkedmesh"} (get raw "type")))
-                   (.setManaged (contains? #{"mesh" "linkedmesh"} (get raw "type"))))
-                 (Label. (tr "attachment-name")) name-field
-                 (Label. (tr "attachment-type")) type-field
-                 (Label. (tr "image")) path-field
-                 (row [(Label. "X") x (Label. "Y") y])
-                 (row [(Label. (tr "rotation")) rotation])
-                 (row [(Label. (tr "width")) width (Label. (tr "height")) height])
+                [(properties/field-row "" [picker (properties/icon-group [use-button restore-button save-button rename-button delete-button])])
+                 (properties/field-row (tr "attachment-name") [name-field])
+                 (properties/field-row (tr "attachment-type") [type-field])
+                 (properties/field-row (tr "image") [path-field])
+                 (properties/field-row (tr "position") [(properties/axis-fields [["X" x] ["Y" y]])])
+                 (properties/field-row (tr "rotation") [rotation])
+                 (properties/field-row (tr "size") [(properties/axis-fields [[(tr "axis-width") width] [(tr "axis-height") height]])])
                  linked-label linked-controls
-                 end-label end-field
-                 raw-controls
-                 (action-button "attachment-save" (tr "attachment-save")
-                                (fn save-entry []
-                                  (change!
-                                    (fn [document]
-                                      (let [type (.getValue type-field)
-                                            values (when (contains? #{"mesh" "path" "boundingbox" "clipping"} type)
-                                                     (mapv #(Double/parseDouble %) (coll/into-> (string/split (.getText vertices) #"[\s,]+") [] (remove string/blank?))))
-                                            base {"type" type "x" (number x) "y" (number y) "rotation" (number rotation)
-                                                  "width" (number width) "height" (number height)}
-                                            changes (case type
-                                                      "point" base
-                                                      ("clipping" "boundingbox") (cond-> (assoc base "vertices" values "vertexCount" (get raw "vertexCount" (quot (count values) 2)))
-                                                                                   (= "clipping" type) (assoc "end" (.getValue end-field)))
-                                                      "linkedmesh" (assoc base "path" (.getText path-field) "parent" (.getText parent-field)
-                                                                          "skin" (.getText parent-skin) "timelines" (.isSelected inherit-deform))
-                                                      "path" (assoc base "vertices" (if (= "path" (get raw "type")) values [-40 0 0 0 40 90 100 90 140 0 180 0])
-                                                                    "vertexCount" (if (= "path" (get raw "type")) (get raw "vertexCount" (quot (count values) 2)) 6)
-                                                                    "closed" (get raw "closed" false) "constantSpeed" (get raw "constantSpeed" true) "lengths" (get raw "lengths" [200]))
-                                                      "mesh" (merge base {"path" (.getText path-field) "vertices" values
-                                                                          "uvs" (get raw "uvs" [0 1 1 1 1 0 0 0]) "triangles" (get raw "triangles" [0 1 2 0 2 3])})
-                                                      (assoc base "path" (.getText path-field)))]
-                                        (if (and (= "region" type) (contains? #{"mesh" "linkedmesh"} (get raw "type")) (= name (.getText name-field)))
-                                          (attachments/restore-image document skin slot-id name)
-                                          (attachments/put document skin slot-id (.getText name-field) changes)))))))
-                 (row [(action-button "attachment-delete" (tr "delete")
-                                      (fn delete-entry [] (change! #(attachments/remove-entry % skin slot-id (.getValue picker)))))
-                       (action-button "attachment-rename-placeholder" (tr "rename-placeholder")
-                                      (fn rename-entry [] (change! #(attachments/rename-placeholder % slot-id name (.getText name-field)))))])]))
+                 end-row
+                 raw-controls]))
        (when (or (not animated) (pos? (:count sequence-value 0)))
          (group "sequence" false
                 (coll/into->
-                  [(when-not animated (row [(Label. (tr "sequence-count")) count-field (Label. (tr "sequence-start")) start-field]))
-                   (when-not animated (row [(Label. (tr "sequence-digits")) digits-field (Label. (tr "sequence-setup")) setup-field]))
-                   (when-not animated (action-button "sequence-apply" (tr "sequence-apply")
-                                                     (fn update-sequence []
-                                                       (change! (fn [document]
-                                                                  (attachments/put document skin slot-id name
-                                                                                   {"sequence" (when (pos? (number count-field))
-                                                                                                 {"count" (long (number count-field)) "start" (long (number start-field))
-                                                                                                  "digits" (long (number digits-field)) "setup" (long (number setup-field))})}))))))
-                   (when (not= "setup" mode) mode-field)
-                   (when (not= "setup" mode) (row [(Label. (tr "sequence-index")) index-field (Label. (tr "sequence-delay")) delay-field]))
-                   (when (not= "setup" mode) (row [(action-button "sequence-key" (tr "key")
-                                                                  (fn key-sequence []
-                                                                    (change! #(attachments/set-sequence-keyframe % animation-id skin slot-id name
-                                                                                                                 {:time (current-time) :index (long (number index-field))
-                                                                                                                  :mode (.getValue mode-field) :delay (number delay-field)}))))
-                                                   (action-button "sequence-delete-key" (tr "delete-key")
-                                                                  (fn delete-sequence-key []
-                                                                    (change! #(attachments/remove-sequence-keyframe % animation-id skin slot-id name (current-time)))))]))] [] (remove nil?))))] [] (remove nil?))))
+                  [(when-not animated (properties/field-row "" [(properties/axis-fields [[(tr "sequence-count") count-field] [(tr "sequence-start") start-field]])]))
+                   (when-not animated (properties/field-row "" [(properties/axis-fields [[(tr "sequence-digits") digits-field] [(tr "sequence-setup") setup-field]])]))
+                   (when-not animated (doto ^Button (properties/icon-action!
+                                                      (action-button "sequence-apply" (tr "sequence-apply")
+                                                                     (fn update-sequence []
+                                                                       (change! (fn [document]
+                                                                                  (attachments/put document skin slot-id name
+                                                                                                   {"sequence" (when (pos? (number count-field))
+                                                                                                                 {"count" (long (number count-field)) "start" (long (number start-field))
+                                                                                                                  "digits" (long (number digits-field)) "setup" (long (number setup-field))})})))))
+                                                      :apply)
+                                        (.setMaxWidth Double/MAX_VALUE)))
+                   (when (not= "setup" mode) (properties/field-row "" [mode-field seq-key-add seq-key-delete]))
+                   (when (not= "setup" mode) (properties/field-row "" [(properties/axis-fields [[(tr "sequence-index") index-field] [(tr "sequence-delay") delay-field]])]))] [] (remove nil?))))] [] (remove nil?))))
 
 (defn management-inspector
   "Skip setup-only controls and source export when Animate has no sequence."
@@ -386,25 +416,108 @@
         (management-inspector-impl context)
         []))))
 
+(defn- skin-cell [active-skin tr]
+  (proxy [ListCell] []
+    (updateItem [item empty-cell]
+      (proxy-super updateItem item empty-cell)
+      (.setText ^ListCell this nil)
+      (.setGraphic ^ListCell this
+                   (when-not empty-cell
+                     (let [active (= active-skin item)
+                           dot (doto (Circle. 3.5)
+                                 (.setFill (if active (Color/web "#6eb8f0") Color/TRANSPARENT))
+                                 (.setStroke (Color/web (if active "#9fd3fa" "#666c76")))
+                                 (.setStrokeWidth 1.2))
+                           name-label (doto (Label. (str item))
+                                        (.setMinWidth 0.0)
+                                        (.setMaxWidth Double/MAX_VALUE))
+                           row-box (doto (HBox. 6.0)
+                                     (.setAlignment Pos/CENTER_LEFT))]
+                       (HBox/setHgrow name-label Priority/ALWAYS)
+                       (when active (.setStyle name-label "-fx-text-fill: #ffffff; -fx-font-weight: bold;"))
+                       (.addAll (.getChildren row-box) ^"[Ljavafx.scene.Node;" (into-array Node [dot (properties/icon (if active :skin :skin-inactive)) name-label]))
+                       (when (= "default" item)
+                         (.add (.getChildren row-box)
+                               (doto (Label. (tr "skin-default"))
+                                 (ui/add-style! "skin-badge"))))
+                       row-box))))))
+
+(defn- source-skin-cell []
+  (proxy [ListCell] []
+    (updateItem [item empty-cell]
+      (proxy-super updateItem item empty-cell)
+      (.setText ^ListCell this nil)
+      (.setGraphic ^ListCell this
+                   (when-not empty-cell
+                     (let [name-label (doto (Label. (str item))
+                                        (.setMinWidth 0.0)
+                                        (.setMaxWidth Double/MAX_VALUE))
+                           row-box (doto (HBox. 6.0)
+                                     (.setAlignment Pos/CENTER_LEFT))]
+                       (HBox/setHgrow name-label Priority/ALWAYS)
+                       (.addAll (.getChildren row-box) ^"[Ljavafx.scene.Node;" (into-array Node [(properties/icon :skin) name-label]))
+                       row-box))))))
+
 (defn skin-inspector
-  "Skeleton-wide skin controls, separate from per-attachment properties."
+  "Skeleton-wide skin controls modeled after Spine's Skins view."
   [{:keys [document tr change! mode]}]
   (let [skin (:active-skin document "default")
-        ^ComboBox active (doto ^ComboBox (identify! (ComboBox. (FXCollections/observableArrayList ^java.util.Collection (data/skin-names document))) "active-skin")
+        skin-names (data/skin-names document)
+        animated (= "animate" mode)
+        ^ComboBox active (doto ^ComboBox (identify! (ComboBox. (FXCollections/observableArrayList ^java.util.Collection skin-names)) "active-skin")
                            (.setValue skin) (.setMaxWidth Double/MAX_VALUE))
         ^TextField name (doto ^TextField (identify! (TextField.) "skin-new-name")
                           (.setPromptText (tr "skin-new-name")))
-        ^ListView sources (doto ^ListView (identify! (ListView. (FXCollections/observableArrayList ^java.util.Collection (data/skin-names document))) "skin-combination-sources")
-                            (.setPrefHeight 120.0))
-        delete (action-button "skin-delete" (tr "skin-delete") (fn delete-skin [] (change! #(attachments/remove-skin % skin))))
-        edit-controls [(row [(action-button "skin-new" (tr "skin-new") (fn new-skin [] (change! #(attachments/create-skin % (.getText name)))))
-                             (action-button "copy-skin" (tr "copy-skin") (fn duplicate-skin [] (change! #(data/duplicate-skin % (.getText name)))))])
-                       delete
-                       (properties/section {:tr tr} "skin-compose" false
-                                           [sources
-                                            (action-button "skin-compose" (tr "skin-compose")
-                                                           (fn compose-skins []
-                                                             (change! #(attachments/compose-skin % (.getText name) (vec (.getSelectedItems (.getSelectionModel sources)))))))])]]
+        ^ListView skin-list (doto ^ListView (identify! (ListView. (FXCollections/observableArrayList ^java.util.Collection skin-names)) "skin-list")
+                              (.setMinHeight 96.0) (.setPrefHeight 150.0) (.setMaxHeight 260.0) (.setFixedCellSize 28.0))
+        ^ListView sources (doto ^ListView (identify! (ListView. (FXCollections/observableArrayList ^java.util.Collection skin-names)) "skin-combination-sources")
+                            (.setPrefHeight 116.0) (.setFixedCellSize 26.0))
+        new-button (properties/icon-button!
+                     (action-button "skin-new" (tr "skin-new") (fn new-skin [] (change! #(attachments/create-skin % (.getText name)))))
+                     :skin-new)
+        copy-button (properties/icon-button!
+                      (action-button "copy-skin" (tr "copy-skin") (fn duplicate-skin [] (change! #(data/duplicate-skin % (.getText name)))))
+                      :skin-duplicate)
+        delete (doto ^Button (properties/icon-button!
+                               (action-button "skin-delete" (tr "skin-delete") (fn delete-skin [] (change! #(attachments/remove-skin % skin))))
+                               :delete)
+                 (ui/add-style! "inspector-icon-danger"))
+        compose-button (doto ^Button (properties/icon-action!
+                                       (action-button "skin-compose" (tr "skin-compose")
+                                                      (fn compose-skins []
+                                                        (change! #(attachments/compose-skin % (.getText name) (vec (.getSelectedItems (.getSelectionModel sources)))))))
+                                       :skin-compose)
+                         (.setMaxWidth Double/MAX_VALUE)
+                         (ui/add-style! "inspector-action-primary"))
+        compose-section (properties/section {:tr tr} "skin-compose" false [sources compose-button])
+        slot-count (count (filterv :attachment (:slots document)))
+        summary-bar (doto (HBox. 6.0)
+                      (.setAlignment Pos/CENTER_LEFT)
+                      (ui/add-style! "skin-summary-bar"))
+        actions-group (properties/icon-group [new-button copy-button delete])
+        top-card (properties/card-block
+                   [(properties/field-row (tr "active-skin") [active actions-group])
+                    name
+                    summary-bar])
+        list-header (doto (HBox. 6.0)
+                      (.setAlignment Pos/CENTER_LEFT)
+                      (ui/add-style! "weight-list-header"))
+        list-title (doto (Label. (tr "skins"))
+                     (.setMinWidth 0.0) (.setMaxWidth Double/MAX_VALUE))
+        list-count (doto (Label. (str (count skin-names)))
+                     (ui/add-style! "weight-list-count"))
+        skin-block (doto (VBox. 0.0) (.setMinWidth 0.0))]
+    (HBox/setHgrow list-title Priority/ALWAYS)
+    (.addAll (.getChildren list-header) ^"[Ljavafx.scene.Node;" (into-array Node [list-title list-count]))
+    (.addAll (.getChildren summary-bar) ^"[Ljavafx.scene.Node;"
+             (into-array Node [(doto (Label. (str (tr "skins") " · " (count skin-names)))
+                                 (ui/add-style! "skin-badge"))
+                               (doto (Label. (str (tr "attachment") " · " slot-count))
+                                 (ui/add-style! "skin-badge")
+                                 (ui/add-style! "skin-badge-active"))]))
+    (.setCellFactory skin-list (reify Callback (call [_ _] (skin-cell skin tr))))
+    (.setCellFactory sources (reify Callback (call [_ _] (source-skin-cell))))
+    (.select (.getSelectionModel skin-list) ^Object skin)
     (.setSelectionMode (.getSelectionModel sources) SelectionMode/MULTIPLE)
     (.select (.getSelectionModel sources) ^Object skin)
     (.addListener (.valueProperty active)
@@ -412,6 +525,13 @@
                     (changed [_ _ old value]
                       (when (and value (not= old value))
                         (change! #(data/select-skin % value))))))
-    (doseq [^Node control edit-controls] (.setDisable control (= "animate" mode)))
-    (.setDisable ^Button delete (or (= "animate" mode) (= "default" skin) (<= (count (data/skin-names document)) 1)))
-    (into [(Label. (tr "active-skin")) active name] edit-controls)))
+    (.addListener (.selectedItemProperty (.getSelectionModel skin-list))
+                  (reify ChangeListener
+                    (changed [_ _ old value]
+                      (when (and value (not= old value) (not= value skin))
+                        (change! #(data/select-skin % value))))))
+    (.addAll (.getChildren skin-block) ^"[Ljavafx.scene.Node;" (into-array Node [list-header skin-list]))
+    (doseq [^Node control [new-button copy-button delete name compose-section]]
+      (.setDisable control animated))
+    (.setDisable ^Button delete (or animated (= "default" skin) (<= (count skin-names) 1)))
+    [top-card skin-block compose-section]))

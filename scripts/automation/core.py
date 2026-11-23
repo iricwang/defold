@@ -152,7 +152,7 @@ class Service:
                 'capabilities': ['owned_hidden_opengl' if self.windows else 'owned_hidden_gpu', 'disk_snapshot_build', 'device_resolution_safe_area',
                                  'input_ack', 'png_capture', 'image_crop', 'image_compare', 'runtime_scene_live', 'log_wait', 'reports', 'scenario_matrix',
                                  'disk_resource_search', 'isolated_resource_runtime_preview', 'compiled_resource_runtime_preview', 'compiled_incremental_import', 'preview_support_objects',
-                                 'editor_gui_snapshot_transactions', 'opt_in_application_ack', 'device_inspection_overlay',
+                                 'editor_gui_snapshot_transactions', 'editor_scene_selection_edits', 'opt_in_application_ack', 'device_inspection_overlay',
                                  'persistent_image_baselines', 'scenario_baseline_assert', 'temporal_capture_sequence',
                                  'bounded_job_wait']
                                 + (['same_render_scene_snapshot','gui_rectangle_queries','node_click','layout_checks',
@@ -161,7 +161,8 @@ class Service:
                 'unsupported': ['attached_session', 'native_extension_build',
                                 'native_extension_source_preview', 'hot_reload', 'text_glyph_geometry', 'custom_render_geometry']
                                + (['metal'] if self.windows else ['same_render_scene_snapshot']),
-                'conditional_capabilities': {'editor_gui_snapshot_transactions':'Requires a running editor with /automation/v1 routes',
+                'conditional_capabilities': {'editor_scene_selection_edits':'Requires a live scene view and selection adapter routes',
+                                             'editor_gui_snapshot_transactions':'Requires a running editor with /automation/v1 routes',
                                              'same_render_scene_snapshot':'Windows exact PDB/ABI checks; capture metadata is authoritative',
                                              'opt_in_application_ack':'Requires explicit sdk/automation.lua integration and app_channel'},
                 'upstream_bridge_integrated': False,

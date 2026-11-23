@@ -27,7 +27,6 @@
             [editor.gui-animation-properties :as animation-properties]
             [editor.gui-animation-preview :as preview]
             [editor.gui-animation-timeline :as timeline]
-            [editor.gui-layout :as gui-layout]
             [editor.localization :as localization]
             [editor.resource :as resource]
             [editor.ui :as ui]
@@ -145,7 +144,7 @@
     (when-let [[x0 y0 x1 y1] marquee]
       (.setStroke gc (Color/web "#83b7fb"))
       (.strokeRect gc (min (double x0) (double x1)) (min (double y0) (double y1))
-                      (Math/abs (- (double x1) (double x0))) (Math/abs (- (double y1) (double y0)))))
+                   (Math/abs (- (double x1) (double x0))) (Math/abs (- (double y1) (double y0)))))
     (.setFill gc (Color/web "#181818"))
     (.fillRect gc 0.0 ruler-y width 32.0)
     (let [visible-frames (* (timeline/visible-span zoom) fps)
@@ -221,7 +220,7 @@
             [node-name nil {:raw-index key-index :time (get key :start_time 0) :easing (get key :easing "linear") :raw-key key}]))
         (when property-id
           (when-let [keyframe (coll/first-where #(< (Math/abs (- (double x) (time-x canvas state (:time %)))) 9.0)
-                                              (timeline/display-keyframes document animation-id node-name property-id))]
+                                                (timeline/display-keyframes document animation-id node-name property-id))]
             [node-name property-id keyframe]))))))
 
 (defn- animation-resource-node [project path]
@@ -237,10 +236,10 @@
     (let [document (edit-fn (read-document node-id))]
       (when (not= document (read-document node-id))
         (g/transact
-        (into [] cat
-              [(g/operation-label "Edit animation")
-               (g/set-property node-id :modified-lines
-                 (code-data/string->lines (animation/write-json document)))]))))))
+          (into [] cat
+                [(g/operation-label "Edit animation")
+                 (g/set-property node-id :modified-lines
+                   (code-data/string->lines (animation/write-json document)))]))))))
 
 (defn attach!
   "Adds a Panthera timeline to a GUI or Collection scene. Only the JSON resource is edited;
@@ -250,8 +249,8 @@
         gui-path (resource/proj-path gui-resource)
         collection (= "collection" (resource/ext gui-resource))
         node-ids! #(if collection
-                    (animation-properties/collection-node-ids resource-node)
-                    (g/node-value resource-node :node-ids))
+                     (animation-properties/collection-node-ids resource-node)
+                     (g/node-value resource-node :node-ids))
         collection-context-cached (cache-last animation-properties/collection-context)
         collection-context! #(collection-context-cached (g/node-value resource-node :scene) (node-ids!))
         node-values (if collection
@@ -267,7 +266,6 @@
         tool-controller-id (g/node-value view-id :tool-controller-id)
         manipulation-handler (atom nil)
         scene-content (first (.getChildrenUnmodifiable parent))
-        layout-tools (when-not collection (gui-layout/attach! scene-content view-id resource-node opts))
         root (BorderPane.)
         content (doto (VBox. 0.0) (.setMinWidth 0.0) (ui/add-style! "gui-animation-workspace") (.setPrefHeight 468.0))
         content-scroll (doto (ScrollPane. content) (.setFitToWidth true) (.setFitToHeight true)
@@ -358,12 +356,12 @@
         resolved-document! (fn [document] (animation/resolve-preview document (:animation-id @state) load-source!))
         evaluate-cached (cache-last animation/evaluate)
         preview-issues-cached (cache-last
-                               (fn [document animation-id node-ids]
-                                 (into (animation/preview-issues document animation-id)
-                                       (comp (map first) (distinct)
-                                             (remove #(contains? node-ids %))
-                                             (map #(str "Animation target is missing: " %)))
-                                       (timeline/tracks document animation-id))))
+                                (fn [document animation-id node-ids]
+                                  (into (animation/preview-issues document animation-id)
+                                        (comp (map first) (distinct)
+                                              (remove #(contains? node-ids %))
+                                              (map #(str "Animation target is missing: " %)))
+                                        (timeline/tracks document animation-id))))
         stop-preview! (fn []
                         (swap! state assoc :playing false :preview false :recording false :draft {})
                         (.setSelected preview-check false)
@@ -537,7 +535,7 @@
                     (set-time! (timeline/navigate (:document @state) (:animation-id @state) (:time @state) direction)))
         selection (fn [] (if (pos? (count (:selected-keys @state))) (:selected-keys @state) (if-let [key (:selected @state)] #{key} #{})))
         raw-selection (fn [] (if (pos? (count (:selected-raws @state))) (:selected-raws @state)
-                              (if-let [index (:selected-raw @state)] #{index} #{})))
+                                 (if-let [index (:selected-raw @state)] #{index} #{})))
         delete-key! (fn []
                       (let [points (selection) indices (raw-selection)]
                         (when (pos? (+ (count points) (count indices)))
@@ -605,18 +603,18 @@
                                (when (not= entries (:displayed-events @state))
                                  (swap! state assoc :displayed-events entries)
                                  (ui/children! event-list
-                                   (into []
-                                         (map (fn [{:keys [key-index time event-id data direction]}]
-                                                (doto (Button. (format "%s  %.3f s  |  %s  |  %s"
-                                                                      (if (neg? (long direction)) "←" "→")
-                                                                      (double time) event-id (pr-str data)))
-                                                  (.setMnemonicParsing false) (.setWrapText true)
-                                                  (.setMaxWidth Double/MAX_VALUE) (.setAlignment Pos/CENTER_LEFT)
-                                                  (.setOnAction (ui/event-handler _
-                                                                  (when (= context [(:document @state) (:animation-id @state)])
-                                                                    (swap! state assoc :playing false)
-                                                                    ((:select! key-inspector) key-index)))))))
-                                         entries)))))
+                                               (into []
+                                                     (map (fn [{:keys [key-index time event-id data direction]}]
+                                                            (doto (Button. (format "%s  %.3f s  |  %s  |  %s"
+                                                                                   (if (neg? (long direction)) "←" "→")
+                                                                                   (double time) event-id (pr-str data)))
+                                                              (.setMnemonicParsing false) (.setWrapText true)
+                                                              (.setMaxWidth Double/MAX_VALUE) (.setAlignment Pos/CENTER_LEFT)
+                                                              (.setOnAction (ui/event-handler _
+                                                                              (when (= context [(:document @state) (:animation-id @state)])
+                                                                                (swap! state assoc :playing false)
+                                                                                ((:select! key-inspector) key-index)))))))
+                                                     entries)))))
         timeline-menu (ContextMenu.)
         add-segment! (fn [kind time node-name]
                        (let [{:keys [document animation-id]} @state
@@ -748,14 +746,14 @@
         track-header (doto (HBox. 6.0) (.setAlignment Pos/CENTER_LEFT) (ui/add-style! "animation-track-header"))
         track-rows (atom {})
         editor-rows-cached (cache-last
-                            (fn [document animation-id collapsed node-name child-counts]
-                              (into []
-                                    (map (fn [row]
-                                           (if-not (:property-id row)
-                                             row
-                                             (assoc row :keyframes (timeline/display-keyframes document animation-id (:node-name row) (:property-id row))))))
-                                    (into (timeline/editor-rows (timeline/tracks document animation-id) collapsed node-name child-counts)
-                                          (timeline/segment-rows document animation-id)))))
+                             (fn [document animation-id collapsed node-name child-counts]
+                               (into []
+                                     (map (fn [row]
+                                            (if-not (:property-id row)
+                                              row
+                                              (assoc row :keyframes (timeline/display-keyframes document animation-id (:node-name row) (:property-id row))))))
+                                     (into (timeline/editor-rows (timeline/tracks document animation-id) collapsed node-name child-counts)
+                                           (timeline/segment-rows document animation-id)))))
         refresh-tracks! (fn []
                           (let [{:keys [document animation-id collapsed time draft active-track muted]} @state
                                 child-counts (if collection
@@ -767,8 +765,8 @@
                                 node-ids (node-ids!)
                                 base-values (cache-last node-values)
                                 keyframes (into {} (keep (fn [row]
-                                                          (when (:property-id row)
-                                                            [[(:node-name row) (:property-id row)] (:keyframes row)]))) rows)]
+                                                           (when (:property-id row)
+                                                             [[(:node-name row) (:property-id row)] (:keyframes row)]))) rows)]
                             (let [viewport-height (.getHeight (.getViewportBounds scroll))
                                   ruler-y (* (.getVvalue scroll) (max 0.0 (- (.getHeight canvas) viewport-height)))]
                               (swap! state assoc :rows rows :viewport-height viewport-height :ruler-y ruler-y)
@@ -876,27 +874,27 @@
                                                                               (commit! (fn [document] (animation/add-animation document name 1.0)))
                                                                               (.setValue animation-choice name))) nil))))])
     (doseq [[^MenuButton menu actions] [[more-menu [["duplicate-clip" "gui-animation-duplicate-clip"
-                                                                  #(let [id (:animation-id @state)
-                                                                         ids (set (animation/animation-ids (:document @state)))
-                                                                         name (loop [index 1] (let [name (str id "_copy" index)] (if (contains? ids name) (recur (inc index)) name)))]
-                                                                     (commit! (fn [document] (animation/duplicate-animation document id name)))
-                                                                     (.setValue animation-choice name))]
-                                                                 ["delete-clip" "gui-animation-delete-clip"
-                                                                  #(commit! (fn [document] (animation/remove-animation document (:animation-id @state))))]]]
-                                       [key-more [["copy-keys" "gui-animation-copy-keys" copy-keys!]
-                                                  ["paste-keys" "gui-animation-paste-keys" paste-keys!]
-                                                  ["commit-all" "gui-animation-commit-all" commit-drafts!]
-                                                  ["reset-all" "gui-animation-reset-all" reset-drafts!]
-                                                  ["custom-curve" "gui-animation-custom-curve"
-                                                   #(when-let [[name property time] (:selected @state)]
-                                                      (let [points (mapv (fn [index] (/ (double index) 16.0)) (range 17))
-                                                            key (coll/first-where (fn [key] (= time (:time key))) (animation/keyframes (:document @state) (:animation-id @state) name property))]
-                                                        (commit! (fn [document] (animation/set-keyframe document (:animation-id @state) name property time (:value key) points)))
-                                                        (.setValue easing-choice points)
-                                                        (swap! state assoc :selected [name property time])))]]]]]
+                                                     #(let [id (:animation-id @state)
+                                                            ids (set (animation/animation-ids (:document @state)))
+                                                            name (loop [index 1] (let [name (str id "_copy" index)] (if (contains? ids name) (recur (inc index)) name)))]
+                                                        (commit! (fn [document] (animation/duplicate-animation document id name)))
+                                                        (.setValue animation-choice name))]
+                                                    ["delete-clip" "gui-animation-delete-clip"
+                                                     #(commit! (fn [document] (animation/remove-animation document (:animation-id @state))))]]]
+                                        [key-more [["copy-keys" "gui-animation-copy-keys" copy-keys!]
+                                                   ["paste-keys" "gui-animation-paste-keys" paste-keys!]
+                                                   ["commit-all" "gui-animation-commit-all" commit-drafts!]
+                                                   ["reset-all" "gui-animation-reset-all" reset-drafts!]
+                                                   ["custom-curve" "gui-animation-custom-curve"
+                                                    #(when-let [[name property time] (:selected @state)]
+                                                       (let [points (mapv (fn [index] (/ (double index) 16.0)) (range 17))
+                                                             key (coll/first-where (fn [key] (= time (:time key))) (animation/keyframes (:document @state) (:animation-id @state) name property))]
+                                                         (commit! (fn [document] (animation/set-keyframe document (:animation-id @state) name property time (:value key) points)))
+                                                         (.setValue easing-choice points)
+                                                         (swap! state assoc :selected [name property time])))]]]]]
       (doseq [[suffix id f] actions]
         (.add (.getItems menu) (doto (MenuItem.) (.setId id) (localize! suffix)
-                                (.setOnAction (ui/event-handler _ ((guarded f) nil)))))))
+                                     (.setOnAction (ui/event-handler _ ((guarded f) nil)))))))
     (ui/children! track-header [(doto (Label.) (localize! "properties") (.setMaxWidth Double/MAX_VALUE))
                                 (icon-button "add-property" "gui-animation-add-property" "+" add-property!)])
     (HBox/setHgrow (first (.getChildren track-header)) Priority/ALWAYS)
@@ -978,8 +976,8 @@
                                     (toString [value] (if (string/blank? value) (localization (localization/message "gui-animation.initial-state")) value))
                                     (fromString [_] nil)))
     (.setOnAction initial-choice (ui/event-handler _
-                                  (when-not @updating
-                                    ((guarded #(commit! (fn [document] (animation/set-initial-state document (:animation-id @state) (.getValue initial-choice))))) nil))))
+                                   (when-not @updating
+                                     ((guarded #(commit! (fn [document] (animation/set-initial-state document (:animation-id @state) (.getValue initial-choice))))) nil))))
     (.setConverter speed-choice (proxy [StringConverter] []
                                   (toString [value] (str value "×")) (fromString [_] nil)))
     (.setOnAction speed-choice (ui/event-handler _ (swap! state assoc :speed (double (.getValue speed-choice)))))
@@ -1006,8 +1004,8 @@
                                   [name-field "New animation name"] [value-field "Keyframe value"]]]
       (.setAccessibleText control text))
     (.setTooltip preview-check (Tooltip. (if collection
-                                          "Preview does not change the Collection. Turn off to edit the scene."
-                                          "Preview does not change the GUI layout. Turn off to edit the layout.")))
+                                           "Preview does not change the Collection. Turn off to edit the scene."
+                                           "Preview does not change the GUI layout. Turn off to edit the layout.")))
     (.setTooltip record-button (doto (Tooltip.) (localize! "record-help")))
     (ui/children! parent [])
     ;; Toolbars are registered before the first CSS pulse, so scene descendants must already be attached.
@@ -1052,8 +1050,8 @@
                                      (swap! state assoc :selected selected)))) nil))))
     (doseq [^ComboBox control [node-choice property-choice]]
       (.setOnAction control (ui/event-handler _
-                             (when-not @updating
-                               (swap! state assoc :active-track [(.getValue node-choice) (.getValue property-choice)])))))
+                              (when-not @updating
+                                (swap! state assoc :active-track [(.getValue node-choice) (.getValue property-choice)])))))
     (.setOnAction time-field (ui/event-handler _ ((guarded #(set-time! (finite-number time-field))) nil)))
     (.setOnAction frame-field (ui/event-handler _ ((guarded #(set-time! (/ (finite-number frame-field)
                                                                            (double (timeline/frames-per-second (:document @state)))))) nil)))
@@ -1123,72 +1121,72 @@
                             (swap! curve-drag assoc :points points)
                             (draw-curve! curve @state points false))))]
       (.setOnMousePressed curve (ui/event-handler event
-                                 (when (= MouseButton/PRIMARY (.getButton ^MouseEvent event))
-                                   (when-let [[name property time] (:selected @state)]
-                                     (let [key (coll/first-where #(= time (:time %)) (animation/keyframes (:document @state) (:animation-id @state) name property))
-                                           easing (:easing key)
-                                           points (if (vector? easing) easing (mapv #(animation/ease easing (/ (double %) 16.0)) (range 17)))]
-                                       (reset! curve-drag {:selection [name property time] :points points :value (:value key)})
-                                       (edit-curve! event))))))
+                                  (when (= MouseButton/PRIMARY (.getButton ^MouseEvent event))
+                                    (when-let [[name property time] (:selected @state)]
+                                      (let [key (coll/first-where #(= time (:time %)) (animation/keyframes (:document @state) (:animation-id @state) name property))
+                                            easing (:easing key)
+                                            points (if (vector? easing) easing (mapv #(animation/ease easing (/ (double %) 16.0)) (range 17)))]
+                                        (reset! curve-drag {:selection [name property time] :points points :value (:value key)})
+                                        (edit-curve! event))))))
       (.setOnMouseDragged curve (ui/event-handler event (edit-curve! event)))
       (.setOnMouseReleased curve (ui/event-handler _
-                                  (when-let [{:keys [selection points value]} @curve-drag]
-                                    (reset! curve-drag nil)
-                                    ((guarded #(let [[name property time] selection]
-                                                 (commit! (fn [document] (animation/set-keyframe document (:animation-id @state) name property time value points)))
-                                                 (.setValue easing-choice points)
-                                                 (swap! state assoc :selected selection))) nil)))))
+                                   (when-let [{:keys [selection points value]} @curve-drag]
+                                     (reset! curve-drag nil)
+                                     ((guarded #(let [[name property time] selection]
+                                                  (commit! (fn [document] (animation/set-keyframe document (:animation-id @state) name property time value points)))
+                                                  (.setValue easing-choice points)
+                                                  (swap! state assoc :selected selection))) nil)))))
     (let [all-keys (fn []
                      (into #{} (mapcat (fn [[name property]]
-                                          (mapv (fn [key] [name property (:time key)])
-                                                (timeline/display-keyframes (:document @state) (:animation-id @state) name property))))
+                                         (mapv (fn [key] [name property (:time key)])
+                                               (timeline/display-keyframes (:document @state) (:animation-id @state) name property))))
                            (timeline/tracks (:document @state) (:animation-id @state))))]
       (.setOnKeyPressed canvas
-        (ui/event-handler event
-          (let [code (.getCode ^KeyEvent event)
-                shortcut (.isShortcutDown ^KeyEvent event)]
-            (cond
-              (and shortcut (contains? #{KeyCode/Z KeyCode/Y} code))
-              (do (swap! state assoc :playing false :draft {})
-                  (ui/execute-command (ui/contexts (.getScene root) true)
-                                      (if (or (= KeyCode/Y code) (.isShiftDown ^KeyEvent event)) :edit.redo :edit.undo) nil)
-                  (refresh-document!) (update-preview!) (.consume event))
-              (= KeyCode/ESCAPE code)
-              (do (reset! drag nil) (swap! state dissoc :drag-offset :dragging-key :marquee) (draw-timeline! canvas @state) (.consume event))
-              (and shortcut (= KeyCode/A code)) (do (swap! state assoc :selected-keys (all-keys) :selected-raws (into #{} (map :key-index) (timeline/segment-rows (:document @state) (:animation-id @state)))) (.consume event))
-              (and shortcut (= KeyCode/C code)) (do ((guarded copy-keys!) nil) (.consume event))
-              (and shortcut (= KeyCode/X code)) (do ((guarded #(do (copy-keys!) (delete-key!))) nil) (.consume event))
-              (and shortcut (= KeyCode/V code)) (do ((guarded paste-keys!) nil) (.consume event))
-              (and (.isShiftDown ^KeyEvent event) (= KeyCode/ENTER code)) (do ((guarded commit-drafts!) nil) (.consume event))
-              (= KeyCode/U code) (do ((guarded reset-drafts!) nil) (.consume event))
-              (contains? #{KeyCode/DELETE KeyCode/BACK_SPACE} code) (do ((guarded delete-key!) nil) (.consume event))
-              (= KeyCode/SPACE code) (do (.fire play-button) (.consume event))
-              (= KeyCode/M code) (do (.fire preview-check) (.consume event))
-              (and (not shortcut) (contains? #{KeyCode/A KeyCode/D} code))
-              (do (if (.isShiftDown ^KeyEvent event)
-                    ((guarded #(navigate! (if (= KeyCode/A code) :previous-frame :next-frame))) nil)
-                    (do (.setValue playback-mode (if (= KeyCode/A code) :reverse :normal)) (.fire play-button)))
-                  (.consume event))
-              (contains? #{KeyCode/Q KeyCode/E} code)
-              (do (let [times (mapv #(double (nth % 2)) (selection))]
-                    (when (pos? (count times)) (set-time! (reduce (if (= KeyCode/Q code) min max) times))))
-                  (.consume event))
-              (= KeyCode/COMMA code) (do ((guarded #(navigate! (if (.isAltDown ^KeyEvent event) :previous-key :previous-frame))) nil) (.consume event))
-              (= KeyCode/PERIOD code) (do ((guarded #(navigate! (if (.isAltDown ^KeyEvent event) :next-key :next-frame))) nil) (.consume event))
-              (contains? #{KeyCode/HOME KeyCode/R} code) (do ((guarded #(navigate! (if (.isShiftDown ^KeyEvent event) :last :first))) nil) (.consume event))
-              (= KeyCode/END code) (do ((guarded #(navigate! :last)) nil) (.consume event))
-              (contains? #{KeyCode/LEFT KeyCode/RIGHT} code)
-              (do ((guarded #(let [fps (timeline/frames-per-second (:document @state))
-                                  delta (/ (* (if (= KeyCode/LEFT code) -1.0 1.0) (if (.isShiftDown ^KeyEvent event) 10.0 1.0)) (double fps))
-                                  keys (selection) raws (raw-selection)
-                                  delta (double (timeline/selection-offset (:document @state) (:animation-id @state) keys raws delta))]
-                              (when (pos? (+ (count keys) (count raws)))
-                                (commit! (fn [document] (animation/move-selection document (:animation-id @state) keys raws delta)))
-                                (swap! state assoc :selected-keys (into #{} (map (fn [[name property time]] [name property (+ (double time) delta)])) keys)
-                                       :selected-raw nil
-                                       :selected-raws (let [total (count (animation/animation-keys (:document @state) (:animation-id @state)))]
-                                                        (set (range (- total (count raws)) total))))))) nil)
-                  (.consume event)))))))
+                        (ui/event-handler event
+                          (let [code (.getCode ^KeyEvent event)
+                                shortcut (.isShortcutDown ^KeyEvent event)]
+                            (cond
+                              (and shortcut (contains? #{KeyCode/Z KeyCode/Y} code))
+                              (do (swap! state assoc :playing false :draft {})
+                                  (ui/execute-command (ui/contexts (.getScene root) true)
+                                                      (if (or (= KeyCode/Y code) (.isShiftDown ^KeyEvent event)) :edit.redo :edit.undo) nil)
+                                  (refresh-document!) (update-preview!) (.consume event))
+                              (= KeyCode/ESCAPE code)
+                              (do (reset! drag nil) (swap! state dissoc :drag-offset :dragging-key :marquee) (draw-timeline! canvas @state) (.consume event))
+                              (and shortcut (= KeyCode/A code)) (do (swap! state assoc :selected-keys (all-keys) :selected-raws (into #{} (map :key-index) (timeline/segment-rows (:document @state) (:animation-id @state)))) (.consume event))
+                              (and shortcut (= KeyCode/C code)) (do ((guarded copy-keys!) nil) (.consume event))
+                              (and shortcut (= KeyCode/X code)) (do ((guarded #(do (copy-keys!) (delete-key!))) nil) (.consume event))
+                              (and shortcut (= KeyCode/V code)) (do ((guarded paste-keys!) nil) (.consume event))
+                              (and (.isShiftDown ^KeyEvent event) (= KeyCode/ENTER code)) (do ((guarded commit-drafts!) nil) (.consume event))
+                              (= KeyCode/U code) (do ((guarded reset-drafts!) nil) (.consume event))
+                              (contains? #{KeyCode/DELETE KeyCode/BACK_SPACE} code) (do ((guarded delete-key!) nil) (.consume event))
+                              (= KeyCode/SPACE code) (do (.fire play-button) (.consume event))
+                              (= KeyCode/M code) (do (.fire preview-check) (.consume event))
+                              (and (not shortcut) (contains? #{KeyCode/A KeyCode/D} code))
+                              (do (if (.isShiftDown ^KeyEvent event)
+                                    ((guarded #(navigate! (if (= KeyCode/A code) :previous-frame :next-frame))) nil)
+                                    (do (.setValue playback-mode (if (= KeyCode/A code) :reverse :normal)) (.fire play-button)))
+                                  (.consume event))
+                              (contains? #{KeyCode/Q KeyCode/E} code)
+                              (do (let [times (mapv #(double (nth % 2)) (selection))]
+                                    (when (pos? (count times)) (set-time! (reduce (if (= KeyCode/Q code) min max) times))))
+                                  (.consume event))
+                              (= KeyCode/COMMA code) (do ((guarded #(navigate! (if (.isAltDown ^KeyEvent event) :previous-key :previous-frame))) nil) (.consume event))
+                              (= KeyCode/PERIOD code) (do ((guarded #(navigate! (if (.isAltDown ^KeyEvent event) :next-key :next-frame))) nil) (.consume event))
+                              (contains? #{KeyCode/HOME KeyCode/R} code) (do ((guarded #(navigate! (if (.isShiftDown ^KeyEvent event) :last :first))) nil) (.consume event))
+                              (= KeyCode/END code) (do ((guarded #(navigate! :last)) nil) (.consume event))
+                              (contains? #{KeyCode/LEFT KeyCode/RIGHT} code)
+                              (do ((guarded #(let [fps (timeline/frames-per-second (:document @state))
+                                                   delta (/ (* (if (= KeyCode/LEFT code) -1.0 1.0) (if (.isShiftDown ^KeyEvent event) 10.0 1.0)) (double fps))
+                                                   keys (selection) raws (raw-selection)
+                                                   delta (double (timeline/selection-offset (:document @state) (:animation-id @state) keys raws delta))]
+                                               (when (pos? (+ (count keys) (count raws)))
+                                                 (commit! (fn [document] (animation/move-selection document (:animation-id @state) keys raws delta)))
+                                                 (swap! state assoc :selected-keys (into #{} (map (fn [[name property time]] [name property (+ (double time) delta)])) keys)
+                                                        :selected-raw nil
+                                                        :selected-raws (let [total (count (animation/animation-keys (:document @state) (:animation-id @state)))]
+                                                                         (set (range (- total (count raws)) total))))))) nil)
+                                  (.consume event)))))))
     (.setOnMousePressed canvas
                         (ui/event-handler event
                           (when (= MouseButton/SECONDARY (.getButton ^MouseEvent event))
@@ -1237,9 +1235,9 @@
                                                 (.setValue easing-choice (:easing keyframe)))))
                                           (reset! drag {:node-name node-name :property-id property-id :keyframe keyframe :x x :keys (selection) :raws (raw-selection)}))
                                       (do (reset! drag (when (>= y (+ (double (get @state :ruler-y 0.0)) 32.0))
-                                                        {:marquee true :x x :y y
-                                                         :keys (if (or (.isShiftDown ^MouseEvent event) (.isShortcutDown ^MouseEvent event)) (selection) #{})
-                                                         :raws (if (or (.isShiftDown ^MouseEvent event) (.isShortcutDown ^MouseEvent event)) (raw-selection) #{})}))
+                                                         {:marquee true :x x :y y
+                                                          :keys (if (or (.isShiftDown ^MouseEvent event) (.isShortcutDown ^MouseEvent event)) (selection) #{})
+                                                          :raws (if (or (.isShiftDown ^MouseEvent event) (.isShortcutDown ^MouseEvent event)) (raw-selection) #{})}))
                                           (when-not (or (.isShiftDown ^MouseEvent event) (.isShortcutDown ^MouseEvent event))
                                             (swap! state assoc :selected-keys #{} :selected-raws #{} :selected-raw nil)
                                             (set-time! (x-time canvas @state x)))
@@ -1251,33 +1249,33 @@
                             ;; Keep the enclosing ScrollPane from stealing keyboard focus.
                             (.consume ^MouseEvent event))))
     (.setOnMouseDragged canvas
-      (ui/event-handler event
-        (when (.isPrimaryButtonDown ^MouseEvent event)
-          (if-let [{:keys [x y keys raws]} (and (:marquee @drag) @drag)]
-            (let [rectangle [x y (.getX ^MouseEvent event) (.getY ^MouseEvent event)]
-                  selected (timeline/box-selection (:rows @state) (:offset @state) (:zoom @state) (.getWidth canvas) rectangle)]
-              (swap! state assoc :marquee rectangle :selected nil :selected-raw nil
-                     :selected-keys (into keys (:keys selected)) :selected-raws (into raws (:raws selected))))
-            (if-let [{:keys [node-name property-id keyframe keys raws]} @drag]
-              (let [time (x-time canvas (cond-> @state (.isAltDown ^MouseEvent event) (assoc :snap false)) (.getX ^MouseEvent event))
-                    delta (timeline/selection-offset (:document @state) (:animation-id @state) keys raws
-                                                     (- (double time) (double (:time keyframe))))]
-                (swap! state assoc :dragging-key [node-name property-id (:time keyframe)] :drag-offset delta))
-              ((guarded #(set-time! (x-time canvas @state (.getX ^MouseEvent event)))) nil)))
-        (draw-timeline! canvas @state))))
+                        (ui/event-handler event
+                          (when (.isPrimaryButtonDown ^MouseEvent event)
+                            (if-let [{:keys [x y keys raws]} (and (:marquee @drag) @drag)]
+                              (let [rectangle [x y (.getX ^MouseEvent event) (.getY ^MouseEvent event)]
+                                    selected (timeline/box-selection (:rows @state) (:offset @state) (:zoom @state) (.getWidth canvas) rectangle)]
+                                (swap! state assoc :marquee rectangle :selected nil :selected-raw nil
+                                       :selected-keys (into keys (:keys selected)) :selected-raws (into raws (:raws selected))))
+                              (if-let [{:keys [node-name property-id keyframe keys raws]} @drag]
+                                (let [time (x-time canvas (cond-> @state (.isAltDown ^MouseEvent event) (assoc :snap false)) (.getX ^MouseEvent event))
+                                      delta (timeline/selection-offset (:document @state) (:animation-id @state) keys raws
+                                                                       (- (double time) (double (:time keyframe))))]
+                                  (swap! state assoc :dragging-key [node-name property-id (:time keyframe)] :drag-offset delta))
+                                ((guarded #(set-time! (x-time canvas @state (.getX ^MouseEvent event)))) nil)))
+                            (draw-timeline! canvas @state))))
     (.setOnMouseReleased canvas
-      (ui/event-handler event
-        (when-let [{:keys [node-name property-id keyframe x keys raws marquee]} @drag]
-          (reset! drag nil)
-          (swap! state dissoc :dragging-key :marquee)
-          (when (and (not marquee) (> (Math/abs (- (.getX ^MouseEvent event) (double x))) 4.0))
-            ((guarded #(let [offset (double (get @state :drag-offset 0.0)) new-time (+ (double (:time keyframe)) offset)]
-                         (commit! (fn [document] (animation/move-selection document (:animation-id @state) keys raws offset)))
-                         (swap! state assoc :selected (when property-id [node-name property-id new-time])
-                                :selected-keys (into #{} (map (fn [[name property time]] [name property (+ (double time) offset)])) keys)
-                                :selected-raws (let [total (count (animation/animation-keys (:document @state) (:animation-id @state)))]
-                                                 (set (range (- total (count raws)) total)))))) nil))
-          (swap! state dissoc :drag-offset))))
+                         (ui/event-handler event
+                           (when-let [{:keys [node-name property-id keyframe x keys raws marquee]} @drag]
+                             (reset! drag nil)
+                             (swap! state dissoc :dragging-key :marquee)
+                             (when (and (not marquee) (> (Math/abs (- (.getX ^MouseEvent event) (double x))) 4.0))
+                               ((guarded #(let [offset (double (get @state :drag-offset 0.0)) new-time (+ (double (:time keyframe)) offset)]
+                                            (commit! (fn [document] (animation/move-selection document (:animation-id @state) keys raws offset)))
+                                            (swap! state assoc :selected (when property-id [node-name property-id new-time])
+                                                   :selected-keys (into #{} (map (fn [[name property time]] [name property (+ (double time) offset)])) keys)
+                                                   :selected-raws (let [total (count (animation/animation-keys (:document @state) (:animation-id @state)))]
+                                                                    (set (range (- total (count raws)) total)))))) nil))
+                             (swap! state dissoc :drag-offset))))
     (ui/user-data! (:tab opts) :editor.dock-windows/restore-content!
                    #(do (dock-windows/restore-slot! scene-pane)
                         (dock-windows/restore-slot! title)))
@@ -1288,21 +1286,20 @@
                       (.setDisable fullscreen (pos? (long @floating-count)))
                       (.setDisable editor-toggle (pos? (long @floating-count))))
           floating-panels (mapv (fn [[slot key menu-items]]
-                                 (dock-windows/register! slot
-                                                        (str (resource/proj-path gui-resource) " — " (localization (localization/message key)))
-                                                        {:persistent-key [(if collection :collection :gui) (resource/proj-path gui-resource) key]
-                                                         :focus! (:focus-view! opts) :floating! floating!
-                                                         :drag-handle (when (contains? #{"dock.gui-animation" "dock.go-animation"} key) workspace-tabs)
-                                                         :home-visible! (fn [visible]
-                                                                          (when (and (not visible) (.isSelected fullscreen))
-                                                                            (.fire fullscreen))
-                                                                          (dock-windows/set-home-visible! slot visible)
-                                                                          (dock-windows/set-tab-empty! (:tab opts) (zero? (count (.getItems scene-split)))))
-                                                         :menu-items menu-items}))
-                               [[scene-pane (if collection "dock.collection-scene" "dock.gui-scene") nil]
-                                [title (if collection "dock.go-animation" "dock.gui-animation") (.getItems more-menu)]])
+                                  (dock-windows/register! slot
+                                                          (str (resource/proj-path gui-resource) " — " (localization (localization/message key)))
+                                                          {:persistent-key [(if collection :collection :gui) (resource/proj-path gui-resource) key]
+                                                           :focus! (:focus-view! opts) :floating! floating!
+                                                           :drag-handle (when (contains? #{"dock.gui-animation" "dock.go-animation"} key) workspace-tabs)
+                                                           :home-visible! (fn [visible]
+                                                                            (when (and (not visible) (.isSelected fullscreen))
+                                                                              (.fire fullscreen))
+                                                                            (dock-windows/set-home-visible! slot visible)
+                                                                            (dock-windows/set-tab-empty! (:tab opts) (zero? (count (.getItems scene-split)))))
+                                                           :menu-items menu-items}))
+                                [[scene-pane (if collection "dock.collection-scene" "dock.gui-scene") nil]
+                                 [title (if collection "dock.go-animation" "dock.gui-animation") (.getItems more-menu)]])
           refresh! (fn [dt]
-                     (when layout-tools ((:refresh! layout-tools)))
                      (when (.isVisible title)
                        (try
                          (refresh-document!)
@@ -1310,8 +1307,8 @@
                            (when (not= context (:event-context @state))
                              (swap! state assoc :event-context context :event-log [] :event-position nil)))
                          (when-let [^Node tab (coll/first-where
-                                               #(identical? workspace-tabs (some-> ^Node % .getParent .getParent .getParent))
-                                               (.lookupAll workspace-tabs ".tab"))]
+                                                #(identical? workspace-tabs (some-> ^Node % .getParent .getParent .getParent))
+                                                (.lookupAll workspace-tabs ".tab"))]
                            (let [width (.getWidth (.getLayoutBounds tab))]
                              (StackPane/setMargin header (Insets. 0.0 0.0 0.0 width))))
                          ((:refresh! key-inspector))
@@ -1343,10 +1340,10 @@
                            (let [duration (double (animation/animation-duration (:document @state) (:animation-id @state)))
                                  next-state (timeline/advance-playback (:time @state) duration (* (double dt) (double (:speed @state))) (.isSelected loop-check) (.getValue playback-mode) (:direction @state))]
                              (let [entries (timeline/playback-events (:document @state) (:animation-id @state)
-                                                                    (:time @state) (* (double dt) (double (:speed @state)))
-                                                                    (.isSelected loop-check) (.getValue playback-mode)
-                                                                    (:direction @state)
-                                                                    (not= [(:animation-id @state) (:time @state)] (:event-position @state)))]
+                                                                     (:time @state) (* (double dt) (double (:speed @state)))
+                                                                     (.isSelected loop-check) (.getValue playback-mode)
+                                                                     (:direction @state)
+                                                                     (not= [(:animation-id @state) (:time @state)] (:event-position @state)))]
                                (when (pos? (count entries))
                                  (swap! state update :event-log #(into [] (take 200) (into entries %)))))
                              (set-time! (:time next-state))
@@ -1409,7 +1406,6 @@
         (.fire editor-toggle))
       {:refresh-fn refresh!
        :visible? (:visible? (second floating-panels))
-       :dispose-fn #(do (when layout-tools ((:dispose! layout-tools)))
-                         (doseq [panel floating-panels] ((:dispose! panel)))
-                         (.hide timeline-menu)
-                         (swap! state assoc :playing false :preview false))})))
+       :dispose-fn #(do (doseq [panel floating-panels] ((:dispose! panel)))
+                        (.hide timeline-menu)
+                        (swap! state assoc :playing false :preview false))})))

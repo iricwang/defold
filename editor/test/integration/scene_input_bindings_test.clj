@@ -175,6 +175,17 @@
           (is (nil? (g/node-value (tile-map-controller view) :op)))
           (is (nil? (cell-at layer-node tile))))))))
 
+;; A right press arms free look in a collection and leaves tile input alone.
+(deftest orthographic-scene-free-look-binding
+  (test-util/with-loaded-project
+    (let [[_ view] (test-util/open-scene-view! project app-view "/logic/atlas_sprite.collection" 128 128)
+          [_ tile-view] (open-tile-map-scene-view! project app-view "/tilegrid/with_layers.tilemap" 128 128)
+          press (action :mouse-pressed 64.0 64.0 :secondary [])]
+      (is (= :orthographic (:type (g/node-value view :camera))))
+      (dispatch-action! view (input/make-input-state) press)
+      (is (= :look (:movement (g/user-data (camera-controller view) ::camera/camera-state))))
+      (is (nil? (:mouse-binding-command (scene/augment-action tile-view press)))))))
+
 (deftest camera-rebound-drag-runs-camera-action
   (test-util/with-loaded-project
     (with-mouse-bindings

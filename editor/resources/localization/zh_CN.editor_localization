@@ -2329,8 +2329,9 @@ gui-layout.pivot = 轴心
 gui-layout.keep-appearance = 修改轴心时保持外观
 gui-layout.native-anchors = 锚点相对于父节点矩形；拉伸会在父节点改变尺寸时保持边距。应用预设前，旧节点仍使用原有适配。
 gui-layout.rect-tool = 矩形
-gui-layout.drag-help = 拖动内部移动，边角调整尺寸；Ctrl 拖黄色轴心吸附九点；Shift 保持比例或限制移动轴；Esc 取消。自动尺寸拖拽后改为手动，编辑布局前请退出动画预览。
+gui-layout.drag-help = 矩形工具 (T)。拖动内部移动，拖边角修改尺寸，拖角外侧旋转，拖黄色轴心设定轴心（双击重置）。Alt 绕轴心缩放；Shift 保持比例/限制轴向/15°吸附；Esc 取消。
 gui-layout.operation = 编辑 GUI 布局
+gui-layout.scene-operation = 编辑矩形
 gui-layout.layout-only = 编辑布局前请退出动画预览。
 
 gui-layout.rect-transform = 矩形变换
@@ -2998,3 +2999,34 @@ skeletal.property-mesh-tools = 网格工具
 skeletal.size = 尺寸
 skeletal.axis-width = 宽
 skeletal.axis-height = 高
+
+skeletal.setup-remesh = 重新布网 · 设置模式
+skeletal.setup-rebind = 重新绑定 · 设置模式
+skeletal.mesh-setup-pending = 请先记录或撤销当前未记录的动画变形，再重新布网或绑定。
+
+skeletal.setup-remesh-short = 重新布网
+skeletal.setup-rebind-short = 重新绑定
+
+skeletal.edit-deform = 变形
+skeletal.mesh-topology-help = 切换到设置模式，编辑顶点与连线；动画变形使用“变形”。
+skeletal.mesh-mode-modify = 修改
+skeletal.mesh-mode-create = 创建
+skeletal.mesh-mode-delete = 删除
+skeletal.mesh-edit-help = 点击或框选顶点；Cmd/Ctrl 加选。双击删点，拖拽连线。右键切换工具，右键拖动画布；Esc/空格退出网格编辑。
+
+skeletal.trace-edit-help = 双击网格线加点，可按住直接拖动；顶点直接拖动。⌘/Ctrl 加选，双击顶点删除；创建模式拖动连线，Shift 约束横纵方向。右键拖动平移；空格/Esc 确认，取消放弃预览。
+
+skeletal.skin-default = 默认
+skeletal.ik-bend = 弯曲方向
+skeletal.constraints = 约束
+skeletal.slots = 插槽
+skeletal.attachments = 附件
+skeletal.tree-filter = 筛选层级
+skeletal.tree-filter-reset = 显示全部
+skeletal.tree-expand-all = 展开全部
+skeletal.tree-collapse-all = 收起全部
+skeletal.tree-lock = 锁定层级滚动
+skeletal.tree-clear-search = 清除搜索
+skeletal.tree-toggle-visibility = 切换显示
+skeletal.tree-toggle-attachment = 激活／隐藏附件
+skeletal.tree-new-constraint = 添加约束

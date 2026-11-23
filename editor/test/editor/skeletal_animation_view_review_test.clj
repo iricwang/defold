@@ -15,7 +15,6 @@
 (ns editor.skeletal-animation-view-review-test
   (:require [clojure.data.json :as json]
             [clojure.test :refer [deftest is]]
-            [dynamo.graph :as g]
             [editor.skeletal-animation-data :as data]
             [editor.skeletal-animation-io :as skeletal-io]
             [editor.skeletal-animation-slots :as slots]
@@ -49,7 +48,7 @@
   (doseq [[operation vertex-count] [[:generate 6] [:reset 4] [:trace 4]]]
     (let [doc (fixture) context (context doc) commits (atom [])]
       (with-redefs-fn
-        {#'g/node-value (fn [_ _] (:draft @(:state context)))
+        {#'view/baseline-document (fn [_] (:draft @(:state context)))
          #'view/attempt! (fn [_ operation] (operation))
          #'view/background-io! (fn [_ work complete] (complete (work)))
          #'view/commit! (fn [_ updated] (swap! commits conj updated))
@@ -69,7 +68,7 @@
   (let [doc (fixture) context (context doc) commits (atom []) jobs (atom 0)
         changed (data/update-bone doc "root" {:x 17.0})]
     (with-redefs-fn
-      {#'g/node-value (fn [_ _] (:draft @(:state context)))
+      {#'view/baseline-document (fn [_] (:draft @(:state context)))
        #'view/attempt! (fn [_ operation] (operation))
        #'view/background-io! (fn [_ work complete]
                                (swap! jobs inc)
@@ -127,7 +126,7 @@
         invoked (atom 0)
         change #(do (swap! invoked inc) (data/update-slot % "mesh" {:attachment {:width 81.0}}))]
     (with-redefs-fn
-      {#'g/node-value (fn [_ _] (:draft @(:state context)))
+      {#'view/baseline-document (fn [_] (:draft @(:state context)))
        #'view/attempt! (fn [_ operation] (operation))
        #'view/commit! (fn [_ updated] (swap! commits conj updated))}
       #(do
@@ -167,7 +166,7 @@
           before (preview-points context doc)
           commits (atom [])]
       (with-redefs-fn
-        {#'g/node-value (fn [_ _] (:draft @(:state context)))
+        {#'view/baseline-document (fn [_] (:draft @(:state context)))
          #'view/attempt! (fn [_ operation] (operation))
          #'view/commit! (fn [_ updated] (swap! commits conj updated))}
         #(#'view/set-key! context))
@@ -190,7 +189,7 @@
       (is (some? field))
       (.setText field "renamed")
       (with-redefs-fn
-        {#'g/node-value (fn [_ _] (:draft @(:state context)))
+        {#'view/baseline-document (fn [_] (:draft @(:state context)))
          #'view/attempt! (fn [_ operation] (operation))
          #'view/commit! (fn [_ updated] (swap! commits conj updated))}
         #(let [activate (fn [] (.handle (.getOnAction field) (ActionEvent. field field)))]
