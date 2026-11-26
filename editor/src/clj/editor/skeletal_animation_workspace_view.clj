@@ -29,8 +29,15 @@
 
 (defn- preview-entry [entry camera render-setup]
   (let [{:keys [document name bounds]} entry
-        sampled (slots/sample-slots document nil 0.0)
-        evaluated (data/evaluate-pose-with-slots document nil 0.0 slots/sample-slots)
+        peer-anim (get-in camera [:peer-animations name])
+        anim-def (when peer-anim (coll/first-where #(= peer-anim (:id %)) (:animations document)))
+        raw-time (double (or (:time camera) 0.0))
+        sample-time (if (and anim-def (pos? (double (:duration anim-def 0.0))))
+                      (mod (max 0.0 raw-time) (double (:duration anim-def)))
+                      0.0)
+        anim-id (when anim-def peer-anim)
+        sampled (slots/sample-slots document anim-id sample-time)
+        evaluated (data/evaluate-pose-with-slots document anim-id sample-time slots/sample-slots)
         rendered (vec (render-setup document sampled evaluated camera))
         active (:active-bone-ids evaluated)
         bones (coll/into-> (:bones evaluated) []

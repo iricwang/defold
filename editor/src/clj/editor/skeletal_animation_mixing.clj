@@ -24,6 +24,7 @@
             [editor.skeletal-animation-physics :as physics]
             [editor.skeletal-animation-skin :as skin]
             [editor.skeletal-animation-slots :as slots]
+            [editor.skeletal-animation-tools-extra :as tools-extra]
             [util.coll :as coll]))
 
 (set! *warn-on-reflection* true)
@@ -255,16 +256,21 @@
                       :time 0.0 :mix-duration default-mix :attachment-threshold 0.0
                       :event-threshold 0.0 :draw-order-threshold 0.0
                       :reverse false :hold-previous false :shortest-rotation false
+                      :include-descendants true
                       :animation-start 0.0 :animation-end (:duration animation 0.0)}
                      specification)]
     (require-value! (and (map? specification) (or animation (:empty entry)) (boolean? (:loop entry))
                          (contains? #{:replace :add} (:blend entry))) "Invalid animation track.")
     (require-value! (coll/every? #{:animation :empty :loop :alpha :blend :time-scale :time :mix-duration
                                    :attachment-threshold :event-threshold :draw-order-threshold :queue :delay
-                                   :reverse :hold-previous :shortest-rotation :animation-start :animation-end}
+                                   :reverse :hold-previous :shortest-rotation :animation-start :animation-end
+                                   :bone-mask :include-descendants}
                                  (coll/keys specification)) "Unsupported animation track option.")
-    (doseq [field [:reverse :hold-previous :shortest-rotation]]
+    (doseq [field [:reverse :hold-previous :shortest-rotation :include-descendants]]
       (require-value! (boolean? (get entry field)) "Playback switches must be boolean."))
+    (when (some? (:bone-mask entry))
+      (require-value! (or (set? (:bone-mask entry)) (vector? (:bone-mask entry)))
+                      "Bone mask must be a set or vector of bone IDs."))
     (require-value! (and (geometry/finite-number? (:animation-start entry))
                          (geometry/finite-number? (:animation-end entry))
                          (<= 0.0 (:animation-start entry) (:animation-end entry) (:duration animation 0.0)))
@@ -275,8 +281,10 @@
     (doseq [field [:time :time-scale :mix-duration]]
       (require-value! (and (geometry/finite-number? (get entry field)) (not (neg? (get entry field))))
                       "Track time, speed and mix duration must be finite and nonnegative."))
-    (assoc (dissoc entry :queue :time) :serial serial :track-time (:time entry)
-           :duration (- (:animation-end entry) (:animation-start entry)) :source-duration (:duration animation 0.0) :mix-time 0.0 :queue [] :applied false)))
+    (cond-> (assoc (dissoc entry :queue :time) :serial serial :track-time (:time entry)
+                   :duration (- (:animation-end entry) (:animation-start entry)) :source-duration (:duration animation 0.0) :mix-time 0.0 :queue [] :applied false)
+      (some? (:bone-mask entry))
+      (assoc :masked-bone-ids (tools-extra/expand-bone-mask document (:bone-mask entry) (:include-descendants entry))))))
 
 (defn- append-entry [document current specification default-mix serial]
   (let [last-entry (or (peek (:queue current)) current)
@@ -470,11 +478,15 @@
                 (mod (:track-time entry) duration)
                 (min (:track-time entry) duration))
         time (+ (:animation-start entry) local)
-        time (if (:reverse entry) (- (:source-duration entry) time) time)]
+        time (if (:reverse entry) (- (:source-duration entry) time) time)
+        active-bones (let [base (get-in state [:activation :bone-ids])]
+                       (if-let [mask (:masked-bone-ids entry)]
+                         (set/intersection base mask)
+                         base))]
     (snapshot (:document state) (:source state)
               (if (:empty entry) {:animation nil :time 0.0 :definition {}}
                   (clip (:document state) {:animation (:animation entry) :time time :loop false}))
-              (get-in state [:activation :bone-ids]))))
+              active-bones)))
 
 (defn- render-entry [state before entry rotations]
   (if-not entry

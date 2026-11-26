@@ -266,7 +266,7 @@
         tool-controller-id (g/node-value view-id :tool-controller-id)
         manipulation-handler (atom nil)
         scene-content (first (.getChildrenUnmodifiable parent))
-        root (BorderPane.)
+        root (doto (BorderPane.) (.setMinSize 0.0 0.0))
         content (doto (VBox. 0.0) (.setMinWidth 0.0) (ui/add-style! "gui-animation-workspace") (.setPrefHeight 468.0))
         content-scroll (doto (ScrollPane. content) (.setFitToWidth true) (.setFitToHeight true)
                              (.setMinSize 0.0 0.0) (ui/add-style! "animation-workspace-scroll"))

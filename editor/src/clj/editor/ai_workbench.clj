@@ -539,7 +539,7 @@
         attachment-label (doto (Label.) (.setWrapText true))
         attach (Button. "＋ 图片 / 文档") clear (Button. "清空") send (Button. "发送")
         composer-ui (atom nil)
-        right (VBox. 8.0) right-dock (VBox.) split (SplitPane.) pane (VBox.)
+        right (VBox. 8.0) right-dock (VBox.) split (doto (SplitPane.) (.setMinSize 0.0 0.0)) pane (doto (VBox.) (.setMinSize 0.0 0.0))
         browser-ui (atom shared-browser) canvas-ui (atom nil) details-ui (atom nil) displayed (atom nil)
         pump-ref (atom (fn no-pump []))
         import-preview-ref (atom nil)

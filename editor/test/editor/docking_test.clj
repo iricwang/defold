@@ -465,3 +465,39 @@
               (is (identical? scene (.getScene handle)))
               (plorer/mouse-release! stage point :primary))
             (finally (dispose!))))))))
+
+;; Narrowing docked Assets or Properties panels below 200px must keep their
+;; inner vertical SplitPanes aligned inside the dock bounds without negative
+;; horizontal shifts or right-edge clipping gaps.
+(deftest narrow-editor-fxml-panes-stay-within-dock-bounds
+  (ui/run-now
+    (let [root ^javafx.scene.Parent (javafx.fxml.FXMLLoader/load (clojure.java.io/resource "editor.fxml"))
+          scene (Scene. root 1200.0 700.0)]
+      (.applyCss root)
+      (.layout root)
+      (let [^AnchorPane left-pane (.lookup root "#left-pane")
+            assets-split (.lookup root "#assets-split")
+            assets-panel (doto (StackPane. (into-array Node [assets-split])) (.setMinSize 80.0 60.0))
+            dock-left (doto (SplitPane. (into-array Node [assets-panel]))
+                        (.setOrientation javafx.geometry.Orientation/VERTICAL)
+                        (.setMinSize 80.0 60.0))
+            ^SplitPane main-split (.lookup root "#main-split")]
+        (.setAll (.getChildren left-pane) ^java.util.Collection [dock-left])
+        (AnchorPane/setTopAnchor dock-left 0.0)
+        (AnchorPane/setBottomAnchor dock-left 0.0)
+        (AnchorPane/setLeftAnchor dock-left 0.0)
+        (AnchorPane/setRightAnchor dock-left 0.0)
+        (.applyCss root)
+        (.layout root)
+        (.setDividerPositions main-split (double-array [0.08]))
+        (.layout root)
+        (.layout root)
+        (let [panel-bounds (.localToScene assets-panel (.getLayoutBounds assets-panel))
+              split-bounds (.localToScene assets-split (.getLayoutBounds assets-split))
+              assets-pane (.lookup root "#assets-pane")
+              pane-bounds (.localToScene assets-pane (.getLayoutBounds assets-pane))]
+          (is (< (.getWidth panel-bounds) 150.0))
+          (is (>= (.getMinX split-bounds) (- (.getMinX panel-bounds) 1.0)))
+          (is (<= (.getMaxX split-bounds) (+ (.getMaxX panel-bounds) 1.0)))
+          (is (>= (.getMinX pane-bounds) (- (.getMinX panel-bounds) 1.0)))
+          (is (<= (.getMaxX pane-bounds) (+ (.getMaxX panel-bounds) 1.0))))))))

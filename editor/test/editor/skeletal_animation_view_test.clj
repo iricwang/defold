@@ -1967,3 +1967,145 @@
             (is (= doc (get-in @state [:interrupted-resource-edit :draft])))
             (is (= doc (g/node-value replacement :document)))
             (is (= history (:undo @g/*the-system*)))))))))
+
+;; Narrowing the skeletal workspace below the sum of its three pane minimums must
+;; shrink child minimums proportionally rather than letting the vertical
+;; layout-split center-shift and clip the right inspector behind a grey gap.
+(deftest narrow-layout-split-avoids-center-clip-and-grey-gap-test
+  (ui/run-now
+    (let [viewport-host (doto (javafx.scene.layout.BorderPane.) (.setMinSize 120.0 100.0))
+          left (doto (javafx.scene.layout.VBox.) (.setMinWidth 180.0))
+          side (doto (javafx.scene.layout.VBox. (into-array javafx.scene.Node [left]))
+                 (.setMinWidth 210.0) (.setPrefWidth 260.0))
+          details-pane (doto (javafx.scene.layout.VBox.)
+                         (.setMinWidth 260.0) (.setPrefWidth 330.0))
+          bottom (doto (javafx.scene.layout.VBox.) (.setMinSize 0.0 180.0))
+          timeline-tabs (doto (javafx.scene.control.TabPane.) (.setMinSize 0.0 140.0))
+          center (#'view/adaptive-split-pane
+                   javafx.geometry.Orientation/HORIZONTAL
+                   (fn fit-center [^javafx.scene.control.SplitPane split]
+                     (let [width (.getWidth split)
+                           height (.getHeight split)]
+                       (when (pos? width)
+                         (let [scale (min 1.0 (/ (max 0.0 (- width 12.0)) 590.0))]
+                           (#'view/set-min-width! viewport-host (* 120.0 scale))
+                           (#'view/set-min-width! side (* 210.0 scale))
+                           (#'view/set-min-width! left (* 180.0 scale))
+                           (#'view/set-min-width! details-pane (* 260.0 scale))))
+                       (when (pos? height)
+                         (#'view/set-min-height! viewport-host (min 100.0 height))))))
+          layout-split (#'view/adaptive-split-pane
+                         javafx.geometry.Orientation/VERTICAL
+                         (fn fit-layout [^javafx.scene.control.SplitPane split]
+                           (let [height (.getHeight split)]
+                             (when (pos? height)
+                               (if-not (= 2 (.size (.getItems split)))
+                                 (#'view/set-min-height! center (min 200.0 height))
+                                 (let [scale (min 1.0 (/ (max 0.0 (- height 12.0)) 380.0))]
+                                   (#'view/set-min-height! center (* 200.0 scale))
+                                   (#'view/set-min-height! bottom (* 180.0 scale))
+                                   (#'view/set-min-height! timeline-tabs (* 140.0 scale))))))))
+          outer-right (doto (javafx.scene.layout.AnchorPane.) (.setMinWidth 80.0))
+          outer-split (doto (javafx.scene.control.SplitPane. (into-array javafx.scene.Node [layout-split outer-right]))
+                        (.setDividerPositions (double-array [0.75])))
+          scene (javafx.scene.Scene. outer-split 1000.0 700.0)]
+      (.addAll (.getItems center) ^java.util.Collection [viewport-host side details-pane])
+      (.setDividerPositions center (double-array [0.60 0.79]))
+      (.addAll (.getItems layout-split) ^java.util.Collection [center bottom])
+      (.setDividerPositions layout-split (double-array [0.67]))
+      (.applyCss (.getRoot scene))
+      (.layout outer-split)
+      (.setDividerPositions outer-split (double-array [0.45]))
+      (.layout outer-split)
+      (.layout outer-split)
+      (let [layout-bounds (.localToScene layout-split (.getLayoutBounds layout-split))
+            center-bounds (.localToScene center (.getLayoutBounds center))
+            viewport-bounds (.localToScene viewport-host (.getLayoutBounds viewport-host))
+            details-bounds (.localToScene details-pane (.getLayoutBounds details-pane))]
+        (is (<= (abs (- (.getMinX center-bounds) (.getMinX layout-bounds))) 2.0))
+        (is (<= (abs (- (.getMaxX center-bounds) (.getMaxX layout-bounds))) 2.0))
+        (is (>= (.getMinX viewport-bounds) (- (.getMinX layout-bounds) 1.0)))
+        (is (<= (.getMaxX details-bounds) (+ (.getMaxX layout-bounds) 1.0))))
+      (.setDividerPositions outer-split (double-array [0.75]))
+      (.layout outer-split)
+      (.layout outer-split)
+      (is (= 120.0 (.getMinWidth viewport-host)))
+      (is (= 210.0 (.getMinWidth side)))
+      (is (= 260.0 (.getMinWidth details-pane))))))
+
+;; Verifies Spine 4.2 ergonomic UX upgrades: global root shortcuts (Ctrl+Tab mode
+;; switch, C/Tab tool toggle, Ctrl+G ghosting, Alt+1/3 coordinate space, H visibility)
+;; working from non-canvas nodes without hijacking TextField input, middle-drag canvas
+;; panning, and automatic inspector return from :skins to :properties on bone selection.
+(deftest spine-ux-shortcuts-gestures-and-inspector-return-test
+  (binding [g/*the-system* (atom (system/make-system {:cache-size 1000}))]
+    (ui/run-now
+      (let [doc (mesh-document true)
+            node (g/make-node! ToolTransactionFixture :document doc)
+            root (javafx.scene.layout.BorderPane.)
+            tree (javafx.scene.control.TreeView.)
+            text-field (javafx.scene.control.TextField.)
+            canvas (javafx.scene.canvas.Canvas. 500.0 400.0)
+            _ (.setCenter root (javafx.scene.layout.VBox. (into-array javafx.scene.Node [canvas tree text-field])))
+            context (assoc (context doc "setup")
+                           :resource-node node :root root :tree tree :canvas canvas
+                           :workspace-cache (atom nil) :preview-cache (atom {})
+                           :status (javafx.scene.control.Label.))
+            state (:state context)
+            fire-key! (fn [target code ctrl alt]
+                        (javafx.event.Event/fireEvent
+                          target
+                          (javafx.scene.input.KeyEvent.
+                            javafx.scene.input.KeyEvent/KEY_PRESSED "" "" code false ctrl alt false)))]
+        (swap! state assoc :tool "move" :previous-tool "rotate")
+        (#'view/install-global-shortcuts! context)
+        (#'view/canvas-events! context)
+        ;; 1. Global shortcuts work even when focus is on TreeView (not canvas)
+        (is (= "setup" (:mode @state)))
+        (fire-key! tree javafx.scene.input.KeyCode/TAB true false)
+        (is (= "animate" (:mode @state)))
+        (fire-key! tree javafx.scene.input.KeyCode/TAB true false)
+        (is (= "setup" (:mode @state)))
+        (fire-key! tree javafx.scene.input.KeyCode/C false false)
+        (is (= "rotate" (:tool @state)))
+        (fire-key! tree javafx.scene.input.KeyCode/TAB false false)
+        (is (= "move" (:tool @state)))
+        (fire-key! tree javafx.scene.input.KeyCode/G true false)
+        (is (true? (:ghosting @state)))
+        (fire-key! tree javafx.scene.input.KeyCode/DIGIT1 false true)
+        (is (= "local" (:coordinate-space @state)))
+        (fire-key! tree javafx.scene.input.KeyCode/DIGIT3 false true)
+        (is (= "world" (:coordinate-space @state)))
+        ;; H toggles visibility of currently selected bone
+        (#'view/set-selection! context :bone "arm")
+        (fire-key! tree javafx.scene.input.KeyCode/H false false)
+        (is (contains? (:hidden-bones @state) "arm"))
+        (fire-key! tree javafx.scene.input.KeyCode/H false false)
+        (is (not (contains? (:hidden-bones @state) "arm")))
+        ;; Typing inside a TextField must NOT trigger tool shortcuts
+        (fire-key! text-field javafx.scene.input.KeyCode/C false false)
+        (is (= "move" (:tool @state)))
+        ;; 2. Selecting a bone auto-returns inspector from :skins to :properties
+        (swap! state assoc :rigging-panel :skins :inspector-locked false)
+        (#'view/set-selection! context :bone "arm")
+        (is (= :properties (:rigging-panel @state)))
+        ;; 3. Middle mouse drag pans canvas (Spine/DCC standard) instead of box-selecting
+        (swap! state assoc :pan-x 100.0 :pan-y 200.0 :zoom 1.0)
+        (javafx.event.Event/fireEvent
+          canvas
+          (javafx.scene.input.MouseEvent.
+            javafx.scene.input.MouseEvent/MOUSE_PRESSED 100.0 100.0 100.0 100.0
+            javafx.scene.input.MouseButton/MIDDLE 1 false false false false false true false false false false nil))
+        (javafx.event.Event/fireEvent
+          canvas
+          (javafx.scene.input.MouseEvent.
+            javafx.scene.input.MouseEvent/MOUSE_DRAGGED 140.0 125.0 140.0 125.0
+            javafx.scene.input.MouseButton/MIDDLE 1 false false false false false true false false false false nil))
+        (javafx.event.Event/fireEvent
+          canvas
+          (javafx.scene.input.MouseEvent.
+            javafx.scene.input.MouseEvent/MOUSE_RELEASED 140.0 125.0 140.0 125.0
+            javafx.scene.input.MouseButton/MIDDLE 1 false false false false false false false false false false nil))
+        (is (= 140.0 (:pan-x @state)))
+        (is (= 225.0 (:pan-y @state)))
+        (is (nil? (:bone-selection-box @state)))))))

@@ -419,7 +419,7 @@
 (defn- skin-cell [active-skin tr]
   (proxy [ListCell] []
     (updateItem [item empty-cell]
-      (proxy-super updateItem item empty-cell)
+      (proxy-super updateItem ^Object item (boolean empty-cell))
       (.setText ^ListCell this nil)
       (.setGraphic ^ListCell this
                    (when-not empty-cell
@@ -445,7 +445,7 @@
 (defn- source-skin-cell []
   (proxy [ListCell] []
     (updateItem [item empty-cell]
-      (proxy-super updateItem item empty-cell)
+      (proxy-super updateItem ^Object item (boolean empty-cell))
       (.setText ^ListCell this nil)
       (.setGraphic ^ListCell this
                    (when-not empty-cell

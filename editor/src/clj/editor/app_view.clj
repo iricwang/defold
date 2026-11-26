@@ -324,6 +324,8 @@
 
 (defn- split-pane-item [pane-desc]
   {:fx/type fx.anchor-pane/lifecycle
+   :min-width 0.0
+   :min-height 0.0
    :split-pane/resizable-with-parent false
    :children [(assoc pane-desc
                 :anchor-pane/left 0.0
@@ -2512,6 +2514,7 @@
           (dock-windows/start-slot-drag! (.getContent tab) (.getScreenX event) (.getScreenY event)))))))
 
 (defn- configure-editor-tab-pane! [^TabPane tab-pane app-view prefs]
+  (.setMinSize tab-pane 0.0 0.0)
   (ui/init-tab-pane! tab-pane)
   (apply-tab-pane-active-style! tab-pane false)
   (.setTabClosingPolicy tab-pane TabPane$TabClosingPolicy/ALL_TABS)
@@ -2748,7 +2751,7 @@
   [app-view localization ^ObservableList tabs tab-spec opts]
   (let [{:keys [icon instance-key style-classes title tooltip view-type
                 connect-view-fn make-view-fn on-closed-fn wrap-content-fn window-only]} tab-spec
-        parent (AnchorPane.)
+        parent (doto (AnchorPane.) (.setMinSize 0.0 0.0))
         tab (doto (Tab.)
               (localization/localize! localization title)
               (.setContent (if wrap-content-fn

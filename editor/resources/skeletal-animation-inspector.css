@@ -992,3 +992,90 @@
     -fx-shape: "";
     -fx-padding: 0;
 }
+
+/* Spine-style compact top command bar */
+#skeletal-workspace #skeletal-top-bar {
+    -fx-background-color: #36373b;
+    -fx-border-color: transparent transparent #252629 transparent;
+    -fx-border-width: 0 0 1 0;
+    -fx-padding: 3 8;
+    -fx-spacing: 5;
+    -fx-alignment: center-left;
+}
+
+#skeletal-workspace #skeletal-top-bar .label {
+    -fx-text-fill: #b8bec8;
+    -fx-font-size: 11.5;
+}
+
+#skeletal-workspace #skeletal-mode-toggle {
+    -fx-background-color: #3e74a8;
+    -fx-border-color: #5d96cc #2f5c87 #284f75 #2f5c87;
+    -fx-border-radius: 3;
+    -fx-background-radius: 3;
+    -fx-border-width: 1;
+    -fx-text-fill: #ffffff;
+    -fx-font-weight: bold;
+    -fx-font-size: 12;
+    -fx-min-width: 82;
+    -fx-min-height: 24;
+    -fx-pref-height: 24;
+    -fx-padding: 0 10;
+}
+
+#skeletal-workspace #skeletal-mode-toggle:hover {
+    -fx-background-color: #4d88c2;
+}
+
+#skeletal-workspace #skeletal-mode-toggle.mode-animate {
+    -fx-background-color: #c4542d;
+    -fx-border-color: #e07652 #9c3f1f #823419 #9c3f1f;
+}
+
+#skeletal-workspace #skeletal-mode-toggle.mode-animate:hover {
+    -fx-background-color: #d6643c;
+}
+
+#skeletal-workspace #skeletal-top-bar .skeletal-top-btn,
+#skeletal-workspace #skeletal-top-bar .skeletal-top-toggle,
+#skeletal-workspace #skeletal-top-bar .skeletal-top-menu {
+    -fx-background-color: #4c4e54;
+    -fx-border-color: #5e6068 #3c3e43 #33353a #3c3e43;
+    -fx-border-width: 1;
+    -fx-border-radius: 3;
+    -fx-background-radius: 3;
+    -fx-text-fill: #e2e5ea;
+    -fx-font-size: 11.5;
+    -fx-min-height: 24;
+    -fx-pref-height: 24;
+    -fx-padding: 0 7;
+}
+
+#skeletal-workspace #skeletal-top-bar .skeletal-top-btn:hover,
+#skeletal-workspace #skeletal-top-bar .skeletal-top-toggle:hover,
+#skeletal-workspace #skeletal-top-bar .skeletal-top-menu:hover {
+    -fx-background-color: #5e6168;
+    -fx-text-fill: #ffffff;
+}
+
+#skeletal-workspace #skeletal-top-bar .skeletal-top-toggle:selected {
+    -fx-background-color: #4a7fae;
+    -fx-border-color: #6aa2d4 #3d6b94 #355e82 #3d6b94;
+    -fx-text-fill: #ffffff;
+}
+
+#skeletal-workspace #skeletal-top-bar .combo-box {
+    -fx-background-color: #46484e;
+    -fx-border-color: #5b5e66 #393b40 #303236 #393b40;
+    -fx-border-width: 1;
+    -fx-border-radius: 3;
+    -fx-background-radius: 3;
+    -fx-min-height: 24;
+    -fx-pref-height: 24;
+    -fx-font-size: 11.5;
+}
+
+#skeletal-workspace #skeletal-top-bar .combo-box .list-cell {
+    -fx-text-fill: #e8ebf0;
+    -fx-padding: 1 6;
+}

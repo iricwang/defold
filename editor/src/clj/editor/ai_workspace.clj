@@ -433,9 +433,9 @@
     {:root content :close! (fn close-studio-shell [] (remove-watch (:snapshot overview) watch-key))}))
 
 (defn make-view! [^AnchorPane parent root initial-context resource-types make-content!]
-  (let [tabs (doto (TabPane.) (.setId "ai-document-tabs") (.setTabClosingPolicy TabPane$TabClosingPolicy/ALL_TABS))
+  (let [tabs (doto (TabPane.) (.setId "ai-document-tabs") (.setMinSize 0.0 0.0) (.setTabClosingPolicy TabPane$TabClosingPolicy/ALL_TABS))
         status (Label.)
-        split (doto (SplitPane.) (.setId "ai-workspace-split"))
+        split (doto (SplitPane.) (.setId "ai-workspace-split") (.setMinSize 0.0 0.0))
         pane (VBox.)
         documents (atom {})
         browser (atom nil)

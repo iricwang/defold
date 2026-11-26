@@ -489,3 +489,99 @@
                                 (contains? #{:out :both} side) (update ref (fnil conj #{}) 0)
                                 (and previous (contains? #{:in :both} side)) (update (:ref previous) (fnil conj #{}) 1)))) {} refs)]
     (edit-curves document animation-id requested {:type "bezier" :preset mode :weight weight})))
+
+(defn- key-flat-equal? [a b]
+  (and (number? (:value a))
+       (number? (:value b))
+       (<= (Math/abs (- (double (:value a)) (double (:value b)))) 1.0e-5)
+       (not= "bezier" (:interpolation a))))
+
+(defn- clean-track-keys [keys]
+  (let [n (count keys)]
+    (if (<= n 1)
+      keys
+      (let [interior-cleaned
+            (loop [i 0
+                   kept []]
+              (if (>= i n)
+                kept
+                (let [curr (nth keys i)
+                      prev (peek kept)
+                      nxt (when (< (inc i) n) (nth keys (inc i)))
+                      redundant-interior? (and prev nxt
+                                               (key-flat-equal? prev curr)
+                                               (key-flat-equal? curr nxt)
+                                               (not= "bezier" (:interpolation curr)))
+                      redundant-tail? (and prev (nil? nxt)
+                                           (key-flat-equal? prev curr))]
+                  (if (or redundant-interior? redundant-tail?)
+                    (recur (inc i) kept)
+                    (recur (inc i) (conj kept curr))))))]
+        interior-cleaned))))
+
+(defn clean-up-keys
+  "Remove redundant bone track keyframes whose values match adjacent keys without
+  altering curve evaluation (Spine 'Clean Up' parity).
+  Returns {:document updated-doc :removed-count n}."
+  [document animation-id]
+  (let [idx (animation-index document animation-id)
+        anim (get-in document [:animations idx])
+        before-count (transduce (map #(count (:keys %))) + 0 (:tracks anim))
+        cleaned-tracks (mapv (fn [track] (update track :keys clean-track-keys)) (:tracks anim))
+        after-count (transduce (map #(count (:keys %))) + 0 cleaned-tracks)
+        updated (assoc-in document [:animations idx :tracks] cleaned-tracks)]
+    {:document updated
+     :removed-count (- before-count after-count)}))
+
+(defn bake-animation-to-keys
+  "Sample evaluated bone poses (including IK, Transform, Path and Physics 4.2
+  simulation) at fixed fps and write baked linear bone keyframes into animation-id.
+  Returns {:document baked-doc :frames n :bones-baked m}."
+  [document animation-id fps]
+  (let [fps (max 1.0 (min 120.0 (double (or fps 30.0))))
+        idx (animation-index document animation-id)
+        anim (get-in document [:animations idx])
+        duration (max 0.0 (double (or (:duration anim) 1.0)))
+        step (/ 1.0 fps)
+        raw-times (if (zero? duration)
+                    [0.0]
+                    (loop [t 0.0 acc []]
+                      (if (>= (+ t 1.0e-6) duration)
+                        (conj acc duration)
+                        (recur (+ t step) (conj acc t)))))
+        setup-by-id (into {} (map (juxt :id identity)) (:bones document))
+        samples (loop [ts raw-times state nil out []]
+                  (if-let [t (first ts)]
+                    (let [res (data/evaluate-pose-with-slots-state document animation-id t state slots/sample-slots)
+                          pose-bones (get-in res [:pose :bones] [])]
+                      (recur (next ts) (:state res) (conj out {:time t :pose (into {} (map (juxt :id identity)) pose-bones)})))
+                    out))
+        props ["x" "y" "rotation" "scale-x" "scale-y" "shear-x" "shear-y"]
+        baked-bones (atom #{})
+        doc-with-keys
+        (reduce
+          (fn [d bone]
+            (let [b-id (:id bone)
+                  setup (get setup-by-id b-id)]
+              (reduce
+                (fn [d2 prop]
+                  (let [pk (keyword prop)
+                        default-v (double (get setup pk (if (contains? #{"scale-x" "scale-y"} prop) 1.0 0.0)))
+                        values (mapv (fn [{:keys [time pose]}]
+                                       [time (double (get-in pose [b-id pk] default-v))])
+                                     samples)
+                        changed? (coll/any? (fn [[_ v]] (> (Math/abs (- v default-v)) 1.0e-4)) values)]
+                    (if-not changed?
+                      d2
+                      (do
+                        (swap! baked-bones conj b-id)
+                        (reduce (fn [d3 [t v]]
+                                  (data/set-keyframe d3 animation-id b-id prop t v "linear"))
+                                d2 values)))))
+                d props)))
+          document
+          (:bones document))
+        {:keys [document]} (clean-up-keys doc-with-keys animation-id)]
+    {:document document
+     :frames (count raw-times)
+     :bones-baked (count @baked-bones)}))

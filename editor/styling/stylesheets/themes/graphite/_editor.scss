@@ -127,3 +127,104 @@
 .property-component .label, .property-component-matrix .label {
   -fx-text-fill: -df-text-dark;
 }
+
+/* Assets pane toggleable type & fuzzy-name filter UI */
+#assets-filter-toggle {
+  -fx-background-color: transparent;
+  -fx-background-radius: 3px;
+  -fx-border-color: transparent;
+  -fx-border-radius: 3px;
+  -fx-border-width: 1px;
+  -fx-padding: 0;
+  -fx-min-width: 22px;
+  -fx-pref-width: 22px;
+  -fx-max-width: 22px;
+  -fx-min-height: 20px;
+  -fx-pref-height: 20px;
+  -fx-max-height: 20px;
+
+  &:hover {
+    -fx-background-color: -df-component-light;
+  }
+
+  &:selected {
+    -fx-background-color: -df-ui-selection;
+    -fx-border-color: -df-ui-accent;
+  }
+}
+
+#assets-filter-bar {
+  -fx-background-color: -df-ui-header;
+  -fx-border-color: transparent transparent -df-ui-divider transparent;
+  -fx-border-width: 0 0 1px 0;
+  -fx-padding: 4px 6px 5px 6px;
+  -fx-spacing: 4px;
+
+  .combo-box {
+    -fx-background-color: -df-background-input;
+    -fx-min-height: 23px;
+    -fx-pref-height: 23px;
+    -fx-font-size: 11.5px;
+
+    .text-field {
+      -fx-background-color: transparent;
+      -fx-border-width: 0;
+      -fx-padding: 1px 4px;
+    }
+  }
+
+  .text-field {
+    -fx-background-color: -df-background-input;
+    -fx-min-height: 23px;
+    -fx-pref-height: 23px;
+    -fx-padding: 1px 6px;
+    -fx-font-size: 11.5px;
+  }
+
+  #assets-filter-deps {
+    -fx-min-height: 23px;
+    -fx-pref-height: 23px;
+    -fx-padding: 0 6px;
+    -fx-font-size: 11px;
+    &:selected {
+      -fx-background-color: -df-ui-selection;
+      -fx-text-fill: -df-text-selected;
+    }
+  }
+
+  #assets-filter-clear {
+    -fx-min-width: 22px;
+    -fx-pref-width: 22px;
+    -fx-min-height: 23px;
+    -fx-pref-height: 23px;
+    -fx-padding: 0;
+    -fx-font-size: 12px;
+  }
+
+  #assets-filter-count {
+    -fx-text-fill: -df-text-dark;
+    -fx-font-size: 11px;
+    -fx-padding: 0 2px;
+  }
+}
+
+#assets .tree-cell {
+  .matched {
+    -fx-fill: -df-defold-blue-lighter;
+    -fx-font-weight: bold;
+  }
+
+  .diminished {
+    -fx-fill: -df-text-dark;
+  }
+
+  &:selected {
+    .diminished {
+      -fx-fill: -df-text-selected;
+      -fx-opacity: 0.78;
+    }
+    .matched {
+      -fx-fill: #ffffff;
+    }
+  }
+}

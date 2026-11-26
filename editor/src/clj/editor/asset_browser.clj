@@ -14,6 +14,7 @@
 
 (ns editor.asset-browser
   (:require [cljfx.api :as fx]
+            [cljfx.fx.h-box :as fx.h-box]
             [cljfx.fx.tree-cell :as fx.tree-cell]
             [cljfx.fx.tree-view :as fx.tree-view]
             [clojure.java.io :as io]
@@ -33,6 +34,8 @@
             [editor.resource :as resource]
             [editor.resource-watch :as resource-watch]
             [editor.ui :as ui]
+            [editor.ui.fuzzy-choices :as fuzzy-choices]
+            [editor.util :as util]
             [editor.workspace :as workspace]
             [util.coll :as coll :refer [pair]]
             [util.defonce :as defonce]
@@ -43,10 +46,17 @@
            [editor.resource FileResource]
            [java.io File]
            [java.nio.file Path Paths]
-           [javafx.scene Node]
-           [javafx.scene.control SelectionMode TreeCell TreeItem TreeView]
+           [javafx.beans.value ChangeListener]
+           [javafx.collections FXCollections]
+           [javafx.geometry Pos]
+           [javafx.scene Node Parent]
+           [javafx.scene.control Button ComboBox ContentDisplay Label SelectionMode TextField TitledPane ToggleButton Tooltip TreeCell TreeItem TreeView]
            [javafx.scene.input Clipboard ClipboardContent DragEvent KeyCode KeyEvent MouseEvent TransferMode]
+           [javafx.scene.layout AnchorPane HBox Priority VBox]
+           [javafx.scene.paint Color]
+           [javafx.scene.shape SVGPath]
            [javafx.stage Stage]
+           [javafx.util StringConverter]
            [org.apache.commons.io FilenameUtils]))
 
 ;; Implementation note: tree item values are either:
@@ -202,20 +212,29 @@
    ;; The reason is that the FileResource 'next' fetched prior to the deletion
    ;; may have changed after the deletion, due to the 'children' field in the record.
    ;; This is why we can't use ui/select! directly, but do our own implementation based on path.
-   (let [^TreeView tree-view (g/node-value asset-browser :tree-view)
-         tree-items (ui/tree-item-seq (.getRoot tree-view))
-         path (resource/resource->proj-path resource)]
-     (when-let [tree-item (coll/first-where
-                            (fn [^TreeItem tree-item]
-                              (let [item (.getValue tree-item)]
-                                (and (resource/resource? item)
-                                     (= path (resource/proj-path item)))))
-                            tree-items)]
-       (doto (.getSelectionModel tree-view)
-         (.clearSelection)
-         (.select tree-item))
-       (when scroll?
-         (ui/scroll-tree-view-to-center-item! tree-view (.getRow tree-view tree-item)))))))
+   (let [^TreeView raw-tree-view (g/node-value asset-browser :raw-tree-view)
+         find-item (fn [^TreeView tv path]
+                     (coll/first-where
+                       (fn [^TreeItem tree-item]
+                         (let [item (.getValue tree-item)]
+                           (and (resource/resource? item)
+                                (= path (resource/proj-path item)))))
+                       (ui/tree-item-seq (.getRoot tv))))
+         path (resource/resource->proj-path resource)
+         ^TreeView tree-view (g/node-value asset-browser :tree-view)
+         tree-item (or (find-item tree-view path)
+                       (when (g/node-value asset-browser :filter-enabled)
+                         (if-let [close-fn (ui/user-data raw-tree-view ::close-filter!)]
+                           (close-fn)
+                           (g/transact {:undoable false} (g/set-property asset-browser :filter-enabled false)))
+                         (find-item (g/node-value asset-browser :tree-view) path)))]
+     (when tree-item
+       (let [^TreeView active-tv (g/node-value asset-browser :tree-view)]
+         (doto (.getSelectionModel active-tv)
+           (.clearSelection)
+           (.select tree-item))
+         (when scroll?
+           (ui/scroll-tree-view-to-center-item! active-tv (.getRow active-tv tree-item))))))))
 
 (defn delete? [selection]
   (and (disk-availability/available?)
@@ -692,6 +711,178 @@
 
 (def ^:private assets-message (localization/message "pane.assets"))
 (def ^:private dependencies-message (localization/message "assets.dependencies"))
+(def ^:private filtered-assets-message (localization/message "assets.filter.results"))
+
+(def ^:private type-group-specs
+  [{:id :group/spine
+    :message (localization/message "assets.filter.group.spine")
+    :exts #{"skeleton" "spine" "spinejson" "skel" "spinescene" "spinemodel" "dbbin" "dbproj"}
+    :always-show? true}
+   {:id :group/images
+    :message (localization/message "assets.filter.group.images")
+    :exts #{"png" "jpg" "jpeg" "webp" "gif" "bmp" "tga" "tif" "tiff" "psd" "psb"}}
+   {:id :group/scripts
+    :message (localization/message "assets.filter.group.scripts")
+    :exts #{"script" "gui_script" "render_script" "editor_script" "lua"}}
+   {:id :group/shaders
+    :message (localization/message "assets.filter.group.shaders")
+    :exts #{"vp" "fp" "cp" "material" "render"}}
+   {:id :group/audio
+    :message (localization/message "assets.filter.group.audio")
+    :exts #{"wav" "ogg"}}])
+
+(def ^:private type-group-exts
+  (into {} (map (juxt :id :exts)) type-group-specs))
+
+(defn collect-file-resources
+  "Collect all visible loaded file resources under resource-tree.
+  When include-dependencies? is false, top-level dependency/builtin subtrees are skipped."
+  [resource-tree include-dependencies?]
+  (when resource-tree
+    (let [root-children (if include-dependencies?
+                          (resource/children resource-tree)
+                          (filterv resource/file-resource? (resource/children resource-tree)))
+          out (transient [])]
+      (letfn [(walk [res]
+                (when (and (resource/loaded? res)
+                           (not (resource/internal? res)))
+                  (if (= :file (resource/source-type res))
+                    (conj! out res)
+                    (doseq [child (resource/children res)]
+                      (walk child)))))]
+        (doseq [child root-children]
+          (walk child)))
+      (persistent! out))))
+
+(defn- resource-ext-lower [res]
+  (let [ext (resource/ext res)]
+    (if (string/blank? ext) "" (string/lower-case ext))))
+
+(defn available-type-options
+  "Build ordered type filter options from the collected file resources:
+  All Types, All Assets (Flat), Spine & category groups, and concrete extensions."
+  [resources localization-state]
+  (let [total (count resources)
+        by-ext (group-by resource-ext-lower resources)
+        all-opt {:id :all
+                 :label (str (localization-state (localization/message "assets.filter.all-types")) " (" total ")")
+                 :count total}
+        flat-opt {:id :all-flat
+                  :label (str (localization-state (localization/message "assets.filter.all-flat")) " (" total ")")
+                  :count total}
+        group-opts (coll/into-> type-group-specs []
+                     (keep (fn [{:keys [id message exts always-show?]}]
+                             (let [n (reduce + 0 (map #(count (get by-ext %)) exts))]
+                               (when (or always-show? (pos? n))
+                                 {:id id
+                                  :label (str (localization-state message) " (" n ")")
+                                  :count n})))))
+        ext-opts (->> by-ext
+                      (keep (fn [[ext items]]
+                              (when (and (not (string/blank? ext)) (seq items))
+                                (let [rt (resource/resource-type (first items))
+                                      raw-label (:label rt)
+                                      localized-label (cond
+                                                        (localization/message-pattern? raw-label) (localization-state raw-label)
+                                                        (string? raw-label) raw-label
+                                                        :else nil)
+                                      base (if (and localized-label (not (string/blank? localized-label)))
+                                             (str localized-label " (." ext ")")
+                                             (str "." ext))]
+                                  {:id [:ext ext]
+                                   :ext ext
+                                   :sort-key base
+                                   :label (str base " [" (count items) "]")
+                                   :count (count items)}))))
+                      (sort (fn [a b] (.compare util/natural-order ^String (:sort-key a) ^String (:sort-key b))))
+                      vec)]
+    (into (into [all-opt flat-opt] group-opts) ext-opts)))
+
+(defn- ext-matches-pattern? [^String ext ^String pattern]
+  (if (string/includes? pattern "*")
+    (let [regex (re-pattern (str "^" (string/replace (java.util.regex.Pattern/quote pattern) "*" "\\E.*\\Q") "$"))]
+      (boolean (re-matches regex ext)))
+    (= ext pattern)))
+
+(defn parse-custom-type-input
+  "Parse text typed into the editable asset type ComboBox.
+  Matches known preset option labels first; otherwise splits custom suffixes
+  (separated by comma/space/semicolon, optional leading '.' or '*.', supports '*' wildcards)
+  into [:custom-exts [pattern ...]]. Blank input returns :all."
+  [input options]
+  (let [trimmed (string/trim (or input ""))]
+    (if (string/blank? trimmed)
+      :all
+      (if-let [preset (coll/first-where
+                        #(and (map? %)
+                              (string? (:label %))
+                              (= (string/lower-case trimmed) (string/lower-case (:label %))))
+                        options)]
+        (:id preset)
+        (let [tokens (->> (string/split trimmed #"[\s,;|]+")
+                          (map (fn [tok]
+                                 (-> tok
+                                     string/trim
+                                     (string/replace #"^\*\." "")
+                                     (string/replace #"^\.+" "")
+                                     string/lower-case)))
+                          (remove string/blank?)
+                          distinct
+                          vec)]
+          (if (empty? tokens)
+            :all
+            [:custom-exts tokens]))))))
+
+(defn filter-active?
+  "Returns true when the asset browser should display a filtered flat list instead
+  of the regular folder hierarchy."
+  [filter-enabled filter-type filter-text]
+  (and (boolean filter-enabled)
+       (or (not= :all (or filter-type :all))
+           (not (string/blank? filter-text)))))
+
+(defn filter-resources
+  "Filter file resources by type-id (:all, :all-flat, :group/*, [:ext ext], or
+  [:custom-exts [pat ...]]) and optional query-text. Empty query-text lists all
+  resources of the selected type in natural path order; non-empty query-text runs
+  fuzzy path matching ranked by score.
+  Returns {:resources [...] :matches {proj-path matching-indices}}."
+  [resources type-id query-text]
+  (let [type-id (or type-id :all)
+        by-type (cond
+                  (or (= :all type-id) (= :all-flat type-id))
+                  (vec resources)
+
+                  (contains? type-group-exts type-id)
+                  (let [exts (get type-group-exts type-id)]
+                    (filterv #(contains? exts (resource-ext-lower %)) resources))
+
+                  (and (vector? type-id) (= :ext (first type-id)))
+                  (let [target-ext (second type-id)]
+                    (filterv #(= target-ext (resource-ext-lower %)) resources))
+
+                  (and (vector? type-id) (= :custom-exts (first type-id)))
+                  (let [patterns (second type-id)]
+                    (filterv (fn [r]
+                               (let [ext (resource-ext-lower r)]
+                                 (and (not (string/blank? ext))
+                                      (coll/any? #(ext-matches-pattern? ext %) patterns))))
+                             resources))
+
+                  :else
+                  (vec resources))
+        trimmed (string/trim (or query-text ""))]
+    (if (string/blank? trimmed)
+      {:resources (vec (sort (fn [a b]
+                               (.compare util/natural-order
+                                         ^String (resource/proj-path a)
+                                         ^String (resource/proj-path b)))
+                             by-type))
+       :matches {}}
+      (let [wrapped (mapv (fn [r] {:resource r :path (resource/proj-path r)}) by-type)
+            matched (fuzzy-choices/filter-options :path :path trimmed wrapped)]
+        {:resources (mapv :resource matched)
+         :matches (into {} (map (fn [entry] [(:path entry) (fuzzy-choices/matching-indices entry)])) matched)}))))
 
 (defn- with-dependencies-subtree [resource-tree]
   (let [children (:children resource-tree)
@@ -712,12 +903,36 @@
     (.getChildren root)))
 
 (g/defnk produce-tree-root
-  [^TreeView raw-tree-view resource-tree]
+  [^TreeView raw-tree-view resource-tree filter-enabled filter-type filter-text filter-include-deps]
   (let [old-root (.getRoot raw-tree-view)
-        new-root (tree-item (with-dependencies-subtree resource-tree))]
-    (sync-tree! old-root new-root)
-    (when-not old-root (apply-default-expansion! new-root))
-    new-root))
+        was-filtered (boolean (:filtered? (ui/user-data raw-tree-view ::filter-display)))
+        active? (filter-active? filter-enabled filter-type filter-text)]
+    (if active?
+      (let [_ (when (and old-root (not was-filtered))
+                (ui/user-data! raw-tree-view ::saved-expanded
+                               (->> old-root
+                                    ui/tree-item-seq
+                                    (coll/pair-map-by tree-item->id TreeItem/.isExpanded))))
+            all-files (collect-file-resources resource-tree filter-include-deps)
+            {:keys [resources matches]} (filter-resources all-files filter-type filter-text)
+            new-root (tree-item (->AssetGroup filtered-assets-message resources))]
+        (ui/user-data! raw-tree-view ::filter-display {:filtered? true :matches matches :count (count resources)})
+        (when-let [update-fn (ui/user-data raw-tree-view ::on-filter-updated)]
+          (update-fn (count resources) true))
+        new-root)
+      (let [new-root (tree-item (with-dependencies-subtree resource-tree))]
+        (ui/user-data! raw-tree-view ::filter-display {:filtered? false :matches nil :count nil})
+        (if (and was-filtered (ui/user-data raw-tree-view ::saved-expanded))
+          (let [saved (ui/user-data raw-tree-view ::saved-expanded)]
+            (doseq [^TreeItem item (ui/tree-item-seq new-root)]
+              (when (get saved (tree-item->id item))
+                (.setExpanded item true))))
+          (do
+            (sync-tree! old-root new-root)
+            (when-not old-root (apply-default-expansion! new-root))))
+        (when-let [update-fn (ui/user-data raw-tree-view ::on-filter-updated)]
+          (update-fn nil false))
+        new-root))))
 
 (defn- auto-expand [items selected-ids]
   (not-every? false?
@@ -893,7 +1108,7 @@
            (ui/succeeding-selection tree-view))))
   (alt-selection [_this _evaluation-context] []))
 
-(defn- describe-tree-cell [localization-state on-drag-dropped item]
+(defn- describe-tree-cell [localization-state on-drag-dropped ^TreeView tree-view item]
   (cond
     (nil? item)
     {}
@@ -903,13 +1118,29 @@
      :graphic {:fx/type ui/image-icon :path "icons/32/Icons_03-Builtins.png" :size 16.0}}
 
     :else
-    {:text (resource/resource-name item)
-     :style-class (into ["cell" "indexed-cell" "tree-cell"] (resource/style-classes item))
-     :on-drag-over drag-over
-     :on-drag-entered drag-entered
-     :on-drag-exited drag-exited
-     :on-drag-dropped on-drag-dropped
-     :graphic {:fx/type ui/image-icon :path (workspace/resource-icon item) :size 16.0}}))
+    (let [filter-display (ui/user-data tree-view ::filter-display)
+          filtered? (boolean (:filtered? filter-display))]
+      (if filtered?
+        (let [proj-path (resource/proj-path item)
+              matching-indices (get (:matches filter-display) proj-path)]
+          {:text nil
+           :style-class (into ["cell" "indexed-cell" "tree-cell"] (resource/style-classes item))
+           :on-drag-over drag-over
+           :on-drag-entered drag-entered
+           :on-drag-exited drag-exited
+           :on-drag-dropped on-drag-dropped
+           :graphic {:fx/type fx.h-box/lifecycle
+                     :alignment :center-left
+                     :spacing 5.0
+                     :children [{:fx/type ui/image-icon :path (workspace/resource-icon item) :size 16.0}
+                                (fuzzy-choices/make-matched-text-flow-cljfx proj-path matching-indices)]}})
+        {:text (resource/resource-name item)
+         :style-class (into ["cell" "indexed-cell" "tree-cell"] (resource/style-classes item))
+         :on-drag-over drag-over
+         :on-drag-entered drag-entered
+         :on-drag-exited drag-exited
+         :on-drag-dropped on-drag-dropped
+         :graphic {:fx/type ui/image-icon :path (workspace/resource-icon item) :size 16.0}}))))
 
 (def ^:private ext-with-tree-view-props
   (fx/make-ext-with-props fx.tree-view/props))
@@ -920,7 +1151,263 @@
   {:fx/type ext-with-tree-view-props
    :desc {:fx/type ui/ext-value :value tree-view}
    :props {:cell-factory {:fx/cell-type fx.tree-cell/lifecycle
-                          :describe (fn/partial #'describe-tree-cell localization-state on-drag-dropped)}}})
+                          :describe (fn/partial #'describe-tree-cell localization-state on-drag-dropped tree-view)}}})
+
+(defn- make-filter-icon ^SVGPath []
+  (doto (SVGPath.)
+    (.setContent "M1.5 2 L12.5 2 L8.2 7.2 L8.2 12 L5.8 10.7 L5.8 7.2 Z")
+    (.setFill Color/TRANSPARENT)
+    (.setStroke (Color/web "#c8ccd4"))
+    (.setStrokeWidth 1.25)
+    (.setMouseTransparent true)))
+
+(defn- find-ancestor-titled-pane ^TitledPane [^Node node]
+  (loop [^Parent p (.getParent node)]
+    (when p
+      (if (instance? TitledPane p)
+        ^TitledPane p
+        (recur (.getParent p))))))
+
+(defn- install-filter-ui! [asset-browser workspace ^TreeView tree-view localization]
+  (let [parent (.getParent tree-view)
+        titled-pane (find-ancestor-titled-pane tree-view)
+        header-host (when titled-pane (.getParent titled-pane))]
+    (when (instance? AnchorPane parent)
+      (let [updating-types (atom false)
+            ^ComboBox type-combo (doto (ComboBox.)
+                                   (.setId "assets-filter-type")
+                                   (.setEditable true)
+                                   (.setMaxWidth Double/MAX_VALUE))
+            ^TextField type-editor (.getEditor type-combo)
+            ^ToggleButton deps-btn (doto (ToggleButton. (localization (localization/message "assets.filter.include-deps")))
+                                     (.setId "assets-filter-deps")
+                                     (.setFocusTraversable false)
+                                     (.setTooltip (Tooltip. (localization (localization/message "assets.filter.include-deps-tooltip")))))
+            ^TextField search-field (doto (TextField.)
+                                      (.setId "assets-filter-text")
+                                      (.setPromptText (localization (localization/message "assets.filter.search-prompt"))))
+            ^Label count-label (doto (Label. "")
+                                 (.setId "assets-filter-count"))
+            ^Button clear-btn (doto (Button. "×")
+                                (.setId "assets-filter-clear")
+                                (.setFocusTraversable false)
+                                (.setTooltip (Tooltip. (localization (localization/message "assets.filter.clear-tooltip")))))
+            row1 (doto (HBox. 4.0 (into-array Node [type-combo deps-btn]))
+                   (.setAlignment Pos/CENTER_LEFT))
+            row2 (doto (HBox. 4.0 (into-array Node [search-field count-label clear-btn]))
+                   (.setAlignment Pos/CENTER_LEFT))
+            ^VBox filter-bar (doto (VBox. 4.0 (into-array Node [row1 row2]))
+                               (.setId "assets-filter-bar")
+                               (.setVisible false)
+                               (.setManaged false))
+            ^ToggleButton toggle-btn (doto (ToggleButton.)
+                                       (.setId "assets-filter-toggle")
+                                       (.setFocusTraversable false)
+                                       (.setContentDisplay ContentDisplay/GRAPHIC_ONLY)
+                                       (.setGraphic (make-filter-icon))
+                                       (.setTooltip (Tooltip. (localization (localization/message "assets.filter.toggle-tooltip")))))
+            refresh-types! (fn []
+                             (let [resource-tree (g/node-value workspace :resource-tree)
+                                   include-deps (boolean (g/node-value asset-browser :filter-include-deps))
+                                   cur-type (or (g/node-value asset-browser :filter-type) :all)
+                                   custom? (and (vector? cur-type) (= :custom-exts (first cur-type)))
+                                   saved-text (when custom? (.getText type-editor))
+                                   opts (available-type-options (collect-file-resources resource-tree include-deps) @localization)
+                                   selected (when-not custom?
+                                              (or (coll/first-where #(= cur-type (:id %)) opts) (first opts)))]
+                               (reset! updating-types true)
+                               (try
+                                 (.setAll (.getItems type-combo) ^java.util.Collection opts)
+                                 (if custom?
+                                   (.setText type-editor (or saved-text ""))
+                                   (do
+                                     (.setValue type-combo selected)
+                                     (.setText type-editor (if (= :all (:id selected)) "" (str (:label selected))))))
+                                 (finally
+                                   (reset! updating-types false)))))
+            set-prop! (fn [prop val]
+                        (g/transact {:undoable false} (g/set-property asset-browser prop val)))
+            apply-filter! (fn []
+                            (g/node-value asset-browser :tree-view)
+                            (.refresh tree-view))
+            set-filter-open! (fn [open?]
+                               (let [open? (boolean open?)]
+                                 (.setSelected toggle-btn open?)
+                                 (.setVisible filter-bar open?)
+                                 (.setManaged filter-bar open?)
+                                 (set-prop! :filter-enabled open?)
+                                 (when open?
+                                   (refresh-types!))
+                                 (apply-filter!)
+                                 (if open?
+                                   (ui/run-later
+                                     (.requestFocus search-field)
+                                     (.selectAll search-field))
+                                   (.requestFocus tree-view))))]
+        (HBox/setHgrow type-combo Priority/ALWAYS)
+        (HBox/setHgrow search-field Priority/ALWAYS)
+        (.setPromptText type-editor (localization (localization/message "assets.filter.type-prompt")))
+        (.setConverter type-combo
+                       (proxy [StringConverter] []
+                         (toString [opt]
+                           (cond
+                             (map? opt) (if (= :all (:id opt)) "" (str (:label opt)))
+                             (string? opt) opt
+                             :else ""))
+                         (fromString [text]
+                           (let [opts (vec (.getItems type-combo))
+                                 parsed (parse-custom-type-input text opts)]
+                             (or (coll/first-where #(= parsed (:id %)) opts)
+                                 {:id parsed :label (string/trim (or text ""))})))))
+        (.setOnShowing type-combo (ui/event-handler _ (refresh-types!)))
+        (.setOnAction type-combo
+                      (ui/event-handler _
+                        (when-not @updating-types
+                          (let [val (.getValue type-combo)
+                                opts (vec (.getItems type-combo))
+                                type-id (cond
+                                          (map? val) (:id val)
+                                          (string? val) (parse-custom-type-input val opts)
+                                          :else (parse-custom-type-input (.getText type-editor) opts))]
+                            (set-prop! :filter-type type-id)
+                            (apply-filter!)))))
+        (.addListener (.textProperty type-editor)
+                      (reify ChangeListener
+                        (changed [_ _ _ new-text]
+                          (when-not @updating-types
+                            (let [opts (vec (.getItems type-combo))
+                                  type-id (parse-custom-type-input new-text opts)]
+                              (set-prop! :filter-type type-id)
+                              (apply-filter!))))))
+        (.setOnKeyPressed type-editor
+                          (ui/event-handler event
+                            (let [^KeyEvent ev event
+                                  code (.getCode ev)]
+                              (cond
+                                (= KeyCode/ESCAPE code)
+                                (do
+                                  (if (not (string/blank? (.getText type-editor)))
+                                    (do (.setText type-editor "")
+                                        (set-prop! :filter-type :all)
+                                        (apply-filter!))
+                                    (set-filter-open! false))
+                                  (.consume ev))
+
+                                (= KeyCode/ENTER code)
+                                (do
+                                  (let [opts (vec (.getItems type-combo))
+                                        type-id (parse-custom-type-input (.getText type-editor) opts)]
+                                    (set-prop! :filter-type type-id)
+                                    (apply-filter!))
+                                  (.consume ev))
+
+                                :else nil))))
+        (.setOnAction deps-btn
+                      (ui/event-handler _
+                        (set-prop! :filter-include-deps (.isSelected deps-btn))
+                        (refresh-types!)
+                        (apply-filter!)))
+        (.addListener (.textProperty search-field)
+                      (reify ChangeListener
+                        (changed [_ _ _ new-val]
+                          (set-prop! :filter-text (or new-val ""))
+                          (apply-filter!))))
+        (.setOnKeyPressed search-field
+                          (ui/event-handler event
+                            (let [^KeyEvent ev event
+                                  code (.getCode ev)]
+                              (cond
+                                (= KeyCode/ESCAPE code)
+                                (do
+                                  (if (not (string/blank? (.getText search-field)))
+                                    (.setText search-field "")
+                                    (set-filter-open! false))
+                                  (.consume ev))
+
+                                (= KeyCode/DOWN code)
+                                (do
+                                  (.requestFocus tree-view)
+                                  (when (pos? (.getExpandedItemCount tree-view))
+                                    (.select (.getSelectionModel tree-view) 0))
+                                  (.consume ev))
+
+                                (= KeyCode/ENTER code)
+                                (do
+                                  (when (pos? (.getExpandedItemCount tree-view))
+                                    (when (empty? (.getSelectedItems (.getSelectionModel tree-view)))
+                                      (.select (.getSelectionModel tree-view) 0))
+                                    (.requestFocus tree-view)
+                                    (ui/execute-command (ui/contexts (.getScene tree-view) true) :file.open-selected nil))
+                                  (.consume ev))
+
+                                :else nil))))
+        (.setOnAction clear-btn
+                      (ui/event-handler _
+                        (let [has-text (not (string/blank? (.getText search-field)))
+                              has-type (not= :all (g/node-value asset-browser :filter-type))]
+                          (if (or has-text has-type)
+                            (do
+                              (.setText search-field "")
+                              (set-prop! :filter-type :all)
+                              (refresh-types!)
+                              (apply-filter!)
+                              (.requestFocus search-field))
+                            (set-filter-open! false)))))
+        (.setOnAction toggle-btn
+                      (ui/event-handler _
+                        (set-filter-open! (.isSelected toggle-btn))))
+        (ui/user-data! tree-view ::on-filter-updated
+                       (fn [cnt active?]
+                         (.setText count-label (if active? (str cnt) ""))))
+        (ui/user-data! tree-view ::close-filter! #(set-filter-open! false))
+        (ui/user-data! tree-view ::open-filter! #(set-filter-open! true))
+        ;; Wrap tree-view inside a VBox [filter-bar tree-view] anchored 0,0,0,0 in the AnchorPane.
+        (let [^AnchorPane content-pane parent
+              ^VBox wrapper (doto (VBox. 0.0)
+                              (.setId "assets-container")
+                              (.setMinHeight 0.0)
+                              (.setMinWidth 0.0))
+              mount-toggle! (fn []
+                              (when (nil? (.getParent toggle-btn))
+                                (let [tp (or (find-ancestor-titled-pane content-pane)
+                                             (when-let [sc (.getScene content-pane)]
+                                               (let [n (.lookup sc "#assets-pane")]
+                                                 (when (instance? TitledPane n) ^TitledPane n))))
+                                      host (when tp (.getParent tp))]
+                                  (when (instance? AnchorPane host)
+                                    (AnchorPane/setTopAnchor toggle-btn 3.0)
+                                    (AnchorPane/setRightAnchor toggle-btn 30.0)
+                                    (.add (.getChildren ^AnchorPane host) toggle-btn)))))]
+          (.remove (.getChildren content-pane) tree-view)
+          (VBox/setVgrow tree-view Priority/ALWAYS)
+          (.addAll (.getChildren wrapper) ^"[Ljavafx.scene.Node;" (into-array Node [filter-bar tree-view]))
+          (AnchorPane/setTopAnchor wrapper 0.0)
+          (AnchorPane/setBottomAnchor wrapper 0.0)
+          (AnchorPane/setLeftAnchor wrapper 0.0)
+          (AnchorPane/setRightAnchor wrapper 0.0)
+          (.add (.getChildren content-pane) wrapper)
+          ;; Ctrl+F inside Assets pane opens/focuses the filter bar; Esc closes it.
+          (.addEventFilter wrapper KeyEvent/KEY_PRESSED
+            (ui/event-handler event
+              (let [^KeyEvent ev event
+                    code (.getCode ev)]
+                (cond
+                  (and (= KeyCode/F code) (.isShortcutDown ev) (not (.isShiftDown ev)) (not (.isAltDown ev)))
+                  (do (set-filter-open! true) (.consume ev))
+
+                  (and (= KeyCode/ESCAPE code) (.isVisible filter-bar))
+                  (do (set-filter-open! false) (.consume ev))
+
+                  :else nil))))
+          (mount-toggle!)
+          (when (nil? (.getParent toggle-btn))
+            (.addListener (.parentProperty content-pane)
+                          (reify ChangeListener
+                            (changed [_ _ _ _] (mount-toggle!)))))
+          (ui/user-data! tree-view ::filter-controls
+                         {:toggle-btn toggle-btn :filter-bar filter-bar :type-combo type-combo
+                          :search-field search-field :deps-btn deps-btn :clear-btn clear-btn :count-label count-label}))
+        (refresh-types!)))))
 
 (defn- setup-asset-browser [asset-browser workspace ^TreeView tree-view localization]
   (.setSelectionMode (.getSelectionModel tree-view) SelectionMode/MULTIPLE)
@@ -955,11 +1442,16 @@
             (.dispatchEvent original-dispatcher event tail))))
       (.setOnDragDetected detected-handler)
       (ui/register-context-menu ::resource-menu)
-      (ui/context! :asset-browser {:workspace workspace :asset-browser asset-browser :localization localization} selection-provider))))
+      (ui/context! :asset-browser {:workspace workspace :asset-browser asset-browser :localization localization} selection-provider))
+    (install-filter-ui! asset-browser workspace tree-view localization)))
 
 (g/defnode AssetBrowser
   (property raw-tree-view TreeView)
   (property prefs g/Any)
+  (property filter-enabled g/Bool (default false))
+  (property filter-type g/Any (default :all))
+  (property filter-text g/Str (default ""))
+  (property filter-include-deps g/Bool (default false))
 
   (input resource-tree FileResource)
   (input active-resource resource/Resource :substitute nil)

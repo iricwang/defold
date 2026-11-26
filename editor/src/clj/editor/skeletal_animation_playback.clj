@@ -32,15 +32,29 @@
 (defn advance [state document elapsed]
   (let [animation (coll/first-where #(= (:animation state) (:id %)) (:animations document))
         duration (double (or (:duration animation) 1.0))
+        range-on? (boolean (:loop-range-enabled state))
+        range-start (if range-on? (max 0.0 (min duration (double (:loop-start state 0.0)))) 0.0)
+        range-end (if range-on?
+                    (max (+ range-start 0.001) (min duration (double (:loop-end state duration))))
+                    duration)
+        range-span (max 0.001 (- range-end range-start))
         changed (not= (:animation state) (:event-animation state))
         state (cond-> state changed (assoc :event-log [] :event-animation (:animation state)))
-        time (min duration (double (:time state 0.0)))
-        sought (not= time (:playback-time state time))
+        raw-time (min duration (double (:time state 0.0)))
+        time (if (and range-on? (:playing state) (< raw-time range-start))
+               range-start
+               raw-time)
+        sought (not= raw-time (:playback-time state raw-time))
         state (cond-> state sought (assoc :preview-time time :mix-transition nil))
         start (nil? (:last-clock state))
         delta (if (or start sought) 0.0 (* (max 0.0 (- elapsed (:last-clock state))) (:speed state 1.0)))
-        end (if (:loop state) (+ time delta) (min duration (+ time delta)))
+        end (if (:loop state) (+ time delta) (min range-end (+ time delta)))
         delta (if (:loop state) delta (- end time))
+        wrapped-time (if (:loop state)
+                       (if range-on?
+                         (+ range-start (mod (max 0.0 (- end range-start)) range-span))
+                         (mod end (max 0.001 duration)))
+                       end)
         preview-time (if changed time (:preview-time state time))
         next-preview-time (+ preview-time delta)
         initial-from (fn initial-from [time] (if (and start (zero? time)) -0.000001 time))
@@ -55,9 +69,9 @@
                    :preview-time (if (:playing state) next-preview-time preview-time)
                    :playback-time time)
       (:playing state)
-      (assoc :time (if (:loop state) (mod end (max 0.001 duration)) end)
-             :playback-time (if (:loop state) (mod end (max 0.001 duration)) end)
-             :playing (or (:loop state) (< end duration))
+      (assoc :time wrapped-time
+             :playback-time wrapped-time
+             :playing (or (:loop state) (< end range-end))
              :event-log (let [log (into (:event-log state []) fired)] (subvec log (max 0 (- (count log) 100)))))
       (and (:playing state) (:mix-transition state))
       (update :mix-transition

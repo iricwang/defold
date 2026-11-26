@@ -251,16 +251,19 @@
                                (group [frame auto-frame])
                                (group [bias-button]) (group [auto-key])
                                (group [store-button swap-button]) bias]))
-    (let [transport (group [(get controls "skeletal-rewind") (get controls "skeletal-previous-key")
-                            (get controls "skeletal-previous-frame") play (get controls "skeletal-next-frame")
-                            end loop-button])]
+    (let [transport (group (vec (keep identity [(get controls "skeletal-rewind") (get controls "skeletal-previous-key")
+                                                (get controls "skeletal-previous-frame") play (get controls "skeletal-next-frame")
+                                                (get controls "skeletal-next-key") end loop-button])))
+          frame-group (when current-frame (group [current-frame]))]
       (.setId transport "skeletal-transport-buttons")
-      (.setMinWidth transport 230.0) (.setPrefWidth transport 230.0) (.setMaxWidth transport 230.0)
-      (.addAll (.getChildren bottom) ^"[Ljavafx.scene.Node;" (into-array Node [transport ruler-host])))
-    ;; Clip/frame entry stays available without wrapping the toolbar.
-    (let [menu (doto (MenuButton. "⋯") (.setId "skeletal-clip-controls") (.setFocusTraversable false))]
-      (.add (.getItems menu) (CustomMenuItem. (group [animation-choice current-frame]) false))
-      (.add (.getChildren top) menu))
+      (.setMinWidth transport 256.0) (.setPrefWidth transport 256.0) (.setMaxWidth transport 256.0)
+      (.addAll (.getChildren bottom) ^"[Ljavafx.scene.Node;"
+               (into-array Node (vec (keep identity [transport frame-group ruler-host])))))
+    ;; Keep clip menu only when an explicit animation-choice is passed without another parent.
+    (when (and animation-choice (nil? (.getParent ^Node animation-choice)))
+      (let [menu (doto (MenuButton. "⋯") (.setId "skeletal-clip-controls") (.setFocusTraversable false))]
+        (.add (.getItems menu) (CustomMenuItem. (group [animation-choice]) false))
+        (.add (.getChildren top) menu)))
     (.setOnAction filter-button
                   (ui/event-handler _
                     (let [menu (ContextMenu.)]

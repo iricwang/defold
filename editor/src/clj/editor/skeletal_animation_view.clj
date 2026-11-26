@@ -28,11 +28,13 @@
             [editor.skeletal-animation-constraints :as constraints]
             [editor.skeletal-animation-curve-view :as curve-view]
             [editor.skeletal-animation-data :as data]
+            [editor.skeletal-animation-dragonbones :as dragonbones]
             [editor.skeletal-animation-events :as events]
             [editor.skeletal-animation-geometry :as geometry]
-            [editor.skeletal-animation-inherit :as inherit]
             [editor.skeletal-animation-graph-edit :as graph-edit]
+            [editor.skeletal-animation-inherit :as inherit]
             [editor.skeletal-animation-io :as animation-io]
+            [editor.skeletal-animation-linter :as linter]
             [editor.skeletal-animation-mesh :as mesh]
             [editor.skeletal-animation-mixing :as mixing]
             [editor.skeletal-animation-navigation :as navigation]
@@ -41,6 +43,7 @@
             [editor.skeletal-animation-preview-export :as preview-export]
             [editor.skeletal-animation-project :as project]
             [editor.skeletal-animation-properties :as properties]
+            [editor.skeletal-animation-psd :as psd]
             [editor.skeletal-animation-render :as render]
             [editor.skeletal-animation-rig-ui :as rig-ui]
             [editor.skeletal-animation-selection :as selection]
@@ -53,6 +56,7 @@
             [editor.skeletal-animation-timeline :as timeline]
             [editor.skeletal-animation-toolbar :as animation-toolbar]
             [editor.skeletal-animation-tools :as tools]
+            [editor.skeletal-animation-tools-extra :as tools-extra]
             [editor.skeletal-animation-trace-view :as trace-view]
             [editor.skeletal-animation-workspace-view :as workspace-view]
             [editor.ui :as ui]
@@ -60,12 +64,13 @@
             [editor.workspace :as workspace]
             [util.coll :as coll])
   (:import [java.io File]
+           [javafx.animation AnimationTimer]
            [javafx.beans.binding Bindings]
            [javafx.beans.value ChangeListener]
            [javafx.collections FXCollections ListChangeListener]
            [javafx.embed.swing SwingFXUtils]
            [javafx.geometry Insets Orientation Pos Side]
-           [javafx.scene Node]
+           [javafx.scene Node Scene]
            [javafx.scene.canvas Canvas GraphicsContext]
            [javafx.scene.control Button ButtonType CheckBox CheckMenuItem ComboBox ContentDisplay ContextMenu CustomMenuItem Dialog Label ListView MenuButton MenuItem SelectionMode ScrollPane ScrollPane$ScrollBarPolicy Separator SeparatorMenuItem Slider SplitPane Tab TabPane TabPane$TabClosingPolicy TextField ToggleButton ToolBar Tooltip TreeItem TreeView]
            [javafx.scene.image Image]
@@ -74,7 +79,7 @@
            [javafx.scene.paint Color]
            [javafx.scene.shape Circle SVGPath]
            [javafx.scene.text Font Text]
-           [javafx.stage FileChooser FileChooser$ExtensionFilter]
+           [javafx.stage FileChooser FileChooser$ExtensionFilter Stage]
            [javafx.util StringConverter]
            [javax.imageio ImageIO]))
 
@@ -110,13 +115,29 @@
     (.addAll (.getChildren box) ^java.util.Collection nodes)
     box))
 
+(defn- set-min-width! [^Region region ^double target]
+  (when (> (abs (- (.getMinWidth region) target)) 0.01)
+    (.setMinWidth region target)))
+
+(defn- set-min-height! [^Region region ^double target]
+  (when (> (abs (- (.getMinHeight region) target)) 0.01)
+    (.setMinHeight region target)))
+
+(defn- adaptive-split-pane [^Orientation orientation fit!]
+  (doto (proxy [SplitPane] []
+          (layoutChildren []
+            (fit! this)
+            (proxy-super layoutChildren)))
+    (.setOrientation orientation)
+    (.setMinSize 0.0 0.0)))
+
 (defn- responsive-tool-host [viewport overlay palette]
   (let [host (doto (BorderPane.) (.setId "skeletal-viewport-host") (.setMinSize 120.0 100.0))
         dock (doto (ScrollPane.) (.setId "skeletal-tool-dock")
                    (.setFitToHeight true) (.setFitToWidth false) (.setPannable false)
                    (.setVbarPolicy ScrollPane$ScrollBarPolicy/NEVER)
                    (.setHbarPolicy ScrollPane$ScrollBarPolicy/AS_NEEDED)
-                   (.setMinHeight 0.0) (.setMaxHeight javafx.scene.layout.Region/USE_PREF_SIZE))
+                   (.setMinSize 0.0 0.0) (.setMaxHeight javafx.scene.layout.Region/USE_PREF_SIZE))
         compact (atom nil)
         refresh (fn refresh-tool-layout []
                   (let [needed (+ 24.0 (.prefWidth ^javafx.scene.layout.Region overlay -1.0))
@@ -621,55 +642,105 @@
 
                 :else {:id (:id slot) :marker true}))) (:slots sampled))))
 
-(defn- ghost-pass [rendered pass tint]
-  (let [positions (coll/into-> (range (count rendered)) {}
-                    (map (fn [index] [(:id (nth rendered index)) index])))
-        terminal [pass ::end]]
+(defn- ghost-pass-scaled [rendered pass tint opacity-scale]
+  (let [prefix [:ghost pass]
+        terminal [prefix :end]
+        positions (coll/into-> (range (count rendered)) {} (map (fn [index] [(:id (nth rendered index)) index])))]
     (conj (mapv (fn [index slot]
                   (let [end-position (get positions (:clip-end slot))
                         end (if (and end-position (> end-position index)
                                      (not (:clip-polygon (nth rendered end-position))))
-                              [pass (:clip-end slot)] terminal)]
-                    (cond-> (update slot :id #(vector pass %))
+                              [prefix (:clip-end slot)] terminal)]
+                    (cond-> (assoc slot :id [prefix (:id slot)])
                       (:clip-polygon slot) (assoc :clip-end end)
                       (:points slot) (assoc :tint tint :dark-tint [0.0 0.0 0.0]
-                                            :opacity (* 0.2 (:opacity slot 1.0))))))
+                                            :opacity (* (double opacity-scale) (:opacity slot 1.0))))))
                 (range (count rendered)) rendered)
           {:id terminal :marker true})))
 
 (defn- ghost-slots [context doc]
-  (let [{:keys [ghosting playing mode animation time fps] :as state} @(:state context)
+  (let [{:keys [ghosting playing mode animation time fps
+                ghost-before ghost-after ghost-step ghost-opacity
+                ghost-while-playing ghost-selected-only
+                ghost-before-color ghost-after-color selected-bones selected-slots]
+         :or {ghost-before 1 ghost-after 1 ghost-step 3.0 ghost-opacity 0.22
+              ghost-while-playing false ghost-selected-only false
+              ghost-before-color [0.4 0.7 1.0] ghost-after-color [1.0 0.5 0.3]}
+         :as state} @(:state context)
         duration (:duration (entity (:animations doc) animation))]
-    ;; Sample ghosts only while editing, so physics replay does not
-    ;; multiply playback cost. Cache until the pose or camera changes.
-    (when (and ghosting (not playing) (= "animate" mode) duration)
-      (let [token [doc animation time fps (select-keys state [:zoom :pan-x :pan-y])]
+    (when (and ghosting (or (not playing) ghost-while-playing) (= "animate" mode) duration)
+      (let [selected-filter (when ghost-selected-only
+                              (let [bone-set (set selected-bones)
+                                    slot-set (set selected-slots)]
+                                (coll/into-> (:slots doc) #{}
+                                  (filter #(or (contains? slot-set (:id %))
+                                               (contains? bone-set (:bone %))))
+                                  (map :id))))
+            token [doc animation time fps ghost-before ghost-after ghost-step ghost-opacity
+                   ghost-before-color ghost-after-color selected-filter
+                   (select-keys state [:zoom :pan-x :pan-y])]
             cache (:ghost-cache context)]
         (if (= token (:token @cache))
           (:slots @cache)
-          (let [slots (coll/into-> [[:before -3.0 [0.4 0.7 1.0]] [:after 3.0 [1.0 0.5 0.3]]] []
-                        (mapcat (fn [[pass offset tint]]
-                                  (let [time (max 0.0 (min duration (+ time (/ offset fps))))
-                                        sampled (slots/sample-slots doc animation time)
-                                        evaluated (data/evaluate-pose-with-slots doc animation time slots/sample-slots)
-                                        context (assoc context :state (atom (assoc state :time time)))]
-                                    (ghost-pass (render-slots context doc sampled evaluated) pass tint)))))]
+          (let [before-passes (mapv (fn [idx]
+                                      [[:before idx] (- (* (double idx) (double ghost-step)))
+                                       ghost-before-color (/ (double ghost-opacity) (double idx))])
+                                    (range 1 (inc (max 0 (long ghost-before)))))
+                after-passes (mapv (fn [idx]
+                                     [[:after idx] (* (double idx) (double ghost-step))
+                                      ghost-after-color (/ (double ghost-opacity) (double idx))])
+                                   (range 1 (inc (max 0 (long ghost-after)))))
+                passes (into before-passes after-passes)
+                slots (coll/into-> passes []
+                        (mapcat (fn [[pass offset tint opacity-scale]]
+                                  (let [sample-time (max 0.0 (min duration (+ time (/ offset fps))))
+                                        sampled (slots/sample-slots doc animation sample-time)
+                                        evaluated (data/evaluate-pose-with-slots doc animation sample-time slots/sample-slots)
+                                        context (assoc context :state (atom (assoc state :time sample-time)))
+                                        rendered (render-slots context doc sampled evaluated)
+                                        rendered (if (coll/not-empty selected-filter)
+                                                   (filterv #(or (:clip-polygon %) (contains? selected-filter (:id %))) rendered)
+                                                   rendered)]
+                                    (ghost-pass-scaled rendered pass tint opacity-scale)))))]
             (reset! cache {:token token :slots slots})
             slots))))))
 
+(defn- resolved-peer-animations [doc state]
+  (let [explicit (get state :peer-animations {})
+        sync-enabled (boolean (:sync-peer-animations state))
+        override (string/trim (str (or (:peer-animation-override state) "")))
+        active-anim (:animation state)]
+    (if-not (and (= "animate" (:mode state))
+                 (or sync-enabled (pos? (count explicit)) (not (string/blank? override))))
+      {}
+      (reduce (fn [acc {:keys [name document]}]
+                (if (= name (:name doc))
+                  acc
+                  (let [anim-ids (mapv :id (:animations document))
+                        anim-set (set anim-ids)
+                        chosen (or (get explicit name)
+                                   (when (and (not (string/blank? override)) (contains? anim-set override)) override)
+                                   (when (and sync-enabled active-anim (contains? anim-set active-anim)) active-anim)
+                                   (when sync-enabled (first anim-ids)))]
+                    (if chosen (assoc acc name chosen) acc))))
+              {} (project/documents doc)))))
+
 (defn- workspace-preview [context doc]
   (let [state @(:state context)
+        peer-animations (resolved-peer-animations doc state)
         camera (assoc (select-keys state [:zoom :pan-x :pan-y])
                  :enabled (true? (:show-workspace-peers state))
                  :width (.getWidth ^Canvas (:canvas context))
-                 :height (.getHeight ^Canvas (:canvas context)))
+                 :height (.getHeight ^Canvas (:canvas context))
+                 :time (if (= "animate" (:mode state)) (:time state 0.0) 0.0)
+                 :peer-animations peer-animations)
         token [doc camera]
         cache (:workspace-cache context)]
     (if (= token (:token @cache))
       (:preview @cache)
       (let [preview (workspace-view/preview doc (:name doc) camera
-                                            (fn render-setup [document sampled evaluated camera]
-                                              (render-slots (assoc context :state (atom (assoc camera :mode "setup" :time 0.0)))
+                                            (fn render-peer [document sampled evaluated camera]
+                                              (render-slots (assoc context :state (atom (assoc camera :mode "setup" :time (:time camera 0.0))))
                                                             document sampled evaluated)))]
         (reset! cache {:token token :preview preview})
         preview))))
@@ -837,6 +908,107 @@
   (when-let [{[px py] :center radius :radius} handle]
     (<= (abs (- (Math/hypot (- x px) (- y py)) radius)) 10.0)))
 
+(defn- build-lattice-entry [context doc slot cols rows]
+  (let [transforms (:transforms (evaluated-pose context doc))
+        world-verts (vec (attachment-points context doc slot transforms))]
+    (when (>= (count world-verts) 6)
+      {:slot-id (:id slot)
+       :cols cols
+       :rows rows
+       :mode (:mode @(:state context))
+       :lattice (tools-extra/make-lattice world-verts cols rows)})))
+
+(defn- active-lattice [context doc]
+  (let [state @(:state context)
+        slot (selected-slot context doc)]
+    (when (and (:lattice-enabled state)
+               (= :slot (:selected-kind state))
+               slot
+               (= "mesh" (get-in slot [:attachment :type]))
+               (editable-preview-attachment context doc))
+      (let [cols (long (max 1 (min 6 (:lattice-cols state 2))))
+            rows (long (max 1 (min 6 (:lattice-rows state 2))))
+            existing (:lattice state)]
+        (if (and existing
+                 (= (:id slot) (:slot-id existing))
+                 (= cols (:cols existing))
+                 (= rows (:rows existing))
+                 (= (:mode state) (:mode existing)))
+          existing
+          (when-let [entry (build-lattice-entry context doc slot cols rows)]
+            (swap! (:state context) assoc :lattice entry)
+            entry))))))
+
+(defn- hit-lattice-handle [context doc x y]
+  (when-let [entry (active-lattice context doc)]
+    (let [{:keys [cols rows control-points]} (:lattice entry)
+          stride (inc cols)]
+      (reduce-kv
+        (fn [_ idx pt]
+          (let [[sx sy] (screen context pt)]
+            (when (< (Math/hypot (- (double x) (double sx)) (- (double y) (double sy))) 10.0)
+              (reduced {:col (mod idx stride) :row (quot idx stride) :entry entry}))))
+        nil control-points))))
+
+(defn- draw-lattice-overlay! [context ^GraphicsContext gc doc]
+  (when-let [{:keys [lattice]} (active-lattice context doc)]
+    (let [{:keys [cols rows control-points]} lattice
+          stride (inc cols)
+          pts (mapv #(screen context %) control-points)]
+      (.setStroke gc (Color/web "#f4b36c"))
+      (.setLineWidth gc 1.5)
+      (.beginPath gc)
+      (doseq [r (range (inc rows))
+              c (range cols)
+              :let [[x0 y0] (nth pts (+ (* r stride) c))
+                    [x1 y1] (nth pts (+ (* r stride) (inc c)))]]
+        (.moveTo gc x0 y0) (.lineTo gc x1 y1))
+      (doseq [c (range (inc cols))
+              r (range rows)
+              :let [[x0 y0] (nth pts (+ (* r stride) c))
+                    [x1 y1] (nth pts (+ (* (inc r) stride) c))]]
+        (.moveTo gc x0 y0) (.lineTo gc x1 y1))
+      (.stroke gc)
+      (doseq [[sx sy] pts]
+        (.setFill gc (Color/web "#f4b36c"))
+        (.fillOval gc (- sx 5.0) (- sy 5.0) 10.0 10.0)
+        (.setStroke gc (Color/web "#171717"))
+        (.setLineWidth gc 1.2)
+        (.strokeOval gc (- sx 5.0) (- sy 5.0) 10.0 10.0)))))
+
+(defn- pinned-skin-overlays [context doc]
+  (let [state @(:state context)
+        raw (str (or (:pinned-skins state) ""))
+        pinned (coll/into-> (string/split raw #",") []
+                 (map string/trim)
+                 (remove string/blank?))
+        available (set (data/skin-names doc))
+        active (get doc :active-skin "default")
+        valid (filterv #(and (contains? available %) (not= % active)) (distinct pinned))]
+    (if (coll/empty? valid)
+      {:slots [] :labels []}
+      (let [anim-id (when (= "animate" (:mode state)) (:id (animation context doc)))
+            time (if (= "animate" (:mode state)) (:time state 0.0) 0.0)
+            spacing (max 180.0 (* 260.0 (double (:zoom state 1.0))))]
+        (reduce-kv
+          (fn [acc idx skin-name]
+            (let [skin-doc (data/select-skin doc skin-name)
+                  dx (* (inc idx) spacing)
+                  offset-ctx (assoc context :state (atom (update state :pan-x + dx)))
+                  sampled (slots/sample-slots skin-doc anim-id time)
+                  evaluated (data/evaluate-pose-with-slots skin-doc anim-id time slots/sample-slots)
+                  rendered (mapv (fn [slot]
+                                   (cond-> (assoc slot :id [:pinned-skin skin-name (:id slot)])
+                                     (:clip-end slot) (assoc :clip-end [:pinned-skin skin-name (:clip-end slot)])))
+                                 (render-slots offset-ctx skin-doc sampled evaluated))
+                  label-x (+ (double (:pan-x state 300.0)) dx -48.0)
+                  label-y (- (double (:pan-y state 300.0)) 140.0)]
+              (-> acc
+                  (update :slots into rendered)
+                  (update :labels conj {:name (str "Skin: " skin-name) :x label-x :y label-y}))))
+          {:slots [] :labels []}
+          valid)))))
+
 (defn- draw! [context]
   (let [doc (document context)
         state @(:state context)
@@ -857,6 +1029,7 @@
                             (= "weights" (:tool state)) (conj (:weight-bone state)))
         active-bones (get (evaluated-pose context doc) :active-bone-ids (set (mapv :id bones)))
         render-slots (render-slots context doc sampled (evaluated-pose context doc))
+        pinned-skins (pinned-skin-overlays context doc)
         peers (workspace-preview context doc)
         hovered-bone (when (and (:pointer state) (not (:drag state)))
                        (let [[x y] (:pointer state)] (bone-at context doc bones transforms x y)))]
@@ -878,7 +1051,10 @@
                   (- (:pan-y state) (* (:zoom state) (/ (.getHeight reference) 2.0)))
                   (* (:zoom state) (.getWidth reference)) (* (:zoom state) (.getHeight reference)))
       (.setGlobalAlpha grid 1.0))
-    ((:render! (:renderer context)) width height (if (false? (:show-images state)) [] (into (into (:slots peers) (ghost-slots context doc)) render-slots)))
+    ((:render! (:renderer context)) width height
+     (if (false? (:show-images state))
+       []
+       (into (into (into (:slots peers) (:slots pinned-skins)) (ghost-slots context doc)) render-slots)))
     (when (not (false? (:show-bones state)))
       (.setStroke gc (Color/web "#a3a3a8"))
       (.setLineWidth gc 1.0)
@@ -892,6 +1068,11 @@
       (.fillRoundRect gc x y width height 6.0 6.0)
       (.setFill gc (Color/web (if active "#e1e5e9" "#a5a5aa")))
       (.fillText gc name (+ x 8.0) (+ y 16.0) (- width 96.0)))
+    (doseq [{:keys [name x y]} (:labels pinned-skins)]
+      (.setFill gc (Color/web "#3e5065cc"))
+      (.fillRoundRect gc (double x) (double y) 128.0 22.0 6.0 6.0)
+      (.setFill gc (Color/web "#e1e5e9"))
+      (.fillText gc ^String name (+ (double x) 8.0) (+ (double y) 15.0) 112.0))
     (doseq [slot (:slots sampled)
             :let [shape (when (contains? active-bones (:bone slot))
                           (geometry/attachment-world-geometry (:attachment slot) transforms (:bone slot) (get (:deforms sampled) (:id slot))))]
@@ -981,7 +1162,9 @@
             (.setLineWidth gc 2.0)
             (doseq [[x y dx dy] [[left top 1 1] [right top -1 1] [left bottom 1 -1] [right bottom -1 -1]]]
               (.strokeLine gc x y (+ x (* dx 9.0)) y)
-              (.strokeLine gc x y x (+ y (* dy 9.0))))))))
+              (.strokeLine gc x y x (+ y (* dy 9.0)))))))
+      (when (and mesh-selected (= id selected))
+        (draw-lattice-overlay! context gc doc)))
     (doseq [slot (:slots sampled) :when (= "path" (get-in slot [:attachment :type]))]
       (let [attachment (:attachment slot)
             curves (constraints/path-curves attachment (get transforms (:bone slot)) transforms (get (:sampled-deforms context) (:id slot)))
@@ -1007,6 +1190,32 @@
         (.setStroke gc (Color/web "#d9d9d9"))
         (.setLineWidth gc 1.0)
         (.strokeOval gc (- x radius) (- y radius) (* radius 2) (* radius 2))))
+    (when (= "weights" (:tool state))
+      (when-let [bound-bones (coll/not-empty (mesh/binding-bones (:attachment (selected-slot context doc))))]
+        (let [shown (vec (take 10 bound-bones))
+              box-w 160.0
+              row-h 16.0
+              box-h (+ 24.0 (* row-h (count shown)))
+              box-x (max 8.0 (- width box-w 10.0))
+              box-y 10.0]
+          (.setFill gc (Color/rgb 28 30 33 0.86))
+          (.fillRoundRect gc box-x box-y box-w box-h 6.0 6.0)
+          (.setStroke gc (Color/web "#555c63"))
+          (.setLineWidth gc 1.0)
+          (.strokeRoundRect gc box-x box-y box-w box-h 6.0 6.0)
+          (.setFont gc (Font/font 11.0))
+          (.setFill gc (Color/web "#dfe4e8"))
+          (.fillText gc (tr context "weights-legend") (+ box-x 8.0) (+ box-y 15.0) (- box-w 16.0))
+          (doseq [[idx bone-id] (map-indexed vector shown)
+                  :let [ry (+ box-y 22.0 (* idx row-h))
+                        active? (= bone-id (:weight-bone state))]]
+            (when active?
+              (.setFill gc (Color/rgb 95 160 190 0.25))
+              (.fillRect gc (+ box-x 3.0) (- ry 2.0) (- box-w 6.0) row-h))
+            (.setFill gc ^Color (weight-color bone-id))
+            (.fillRect gc (+ box-x 8.0) (+ ry 1.0) 10.0 10.0)
+            (.setFill gc (Color/web (if active? "#ffffff" "#cfd6dc")))
+            (.fillText gc (str bone-id) (+ box-x 24.0) (+ ry 10.0) (- box-w 30.0))))))
     (let [hidden-bones (hidden-bone-ids doc (:hidden-bones state))]
       (when (not (false? (:show-bones state)))
         (doseq [bone (sort-by #(contains? highlighted-bones (:id %)) bones)
@@ -1267,7 +1476,7 @@
       (do
         (when (not= tool (:tool state))
           (swap! (:state context) dissoc :binding)
-          (swap! (:state context) assoc :previous-tool (:tool state) :tool tool))
+          (swap! (:state context) assoc :previous-tool (or (:tool state) "move") :tool tool))
         (swap! (:state context) assoc :rigging-panel (if (= "weights" tool) :weights :properties) :inspector-token nil)))))
 
 (defn- fit! [context]
@@ -1306,7 +1515,17 @@
            (not (:binding @(:state context)))
            (= "mesh" (get-in (selected-slot context (document context)) [:attachment :type])))
     (select-weight-bones! context [id])
-    (swap! (:state context) assoc :selected-kind kind :selected id :selected-attachment nil :tree-selection nil :selected-bones (if (= :bone kind) #{id} #{}) :selected-slots (if (= :slot kind) #{id} #{}) :vertex 0 :vertices #{} :mesh-edge nil :mesh-pivot nil :bind-bones nil :selected-key nil :selected-keys #{} :weight-picked-bones nil :inspector-token nil)))
+    (swap! (:state context)
+           (fn update-selection [s]
+             (cond-> (assoc s :selected-kind kind :selected id :selected-attachment nil :tree-selection nil
+                            :selected-bones (if (= :bone kind) #{id} #{})
+                            :selected-slots (if (= :slot kind) #{id} #{})
+                            :vertex 0 :vertices #{} :mesh-edge nil :mesh-pivot nil :lattice nil :bind-bones nil
+                            :selected-key nil :selected-keys #{} :weight-picked-bones nil :inspector-token nil)
+               (and (= :skins (:rigging-panel s))
+                    (not (:inspector-locked s))
+                    (contains? #{:bone :slot :ik :transform :path :physics :event} kind))
+               (assoc :rigging-panel :properties))))))
 
 (declare tree-attachments select-tree-attachment! sync-tree-selection!)
 
@@ -1513,6 +1732,75 @@
 (defn- drag-vertices [context doc selection start target]
   (let [[dx dy] (mapv - target start)]
     (transform-vertices context doc selection [1.0 0.0 0.0 1.0 dx dy])))
+
+(defn- apply-lattice-deformation [context base-doc rest-world-verts deformed-world-verts]
+  (when-not (editable-preview-attachment context base-doc)
+    (throw (ex-info (tr context "preview-attachment-readonly") {})))
+  (let [slot (selected-slot context base-doc)
+        attachment (:attachment slot)
+        state @(:state context)
+        transforms (:transforms (evaluated-pose context base-doc))
+        rest-pts (vec (partitionv 2 rest-world-verts))
+        deformed-pts (vec (partitionv 2 deformed-world-verts))
+        deltas (mapv (fn [[ox oy] [nx ny]] [(- (double nx) (double ox)) (- (double ny) (double oy))]) rest-pts deformed-pts)
+        influences (or (coll/not-empty (:weights attachment))
+                       (mapv (fn [_] [{:bone (:bone slot) :weight 1.0}]) rest-pts))
+        local-delta (fn local-delta [matrix delta]
+                      (let [origin (inverse-point matrix [0.0 0.0])
+                            end (inverse-point matrix delta)]
+                        (when-not (and origin end) (throw (ex-info (tr context "singular-bone") {})))
+                        (mapv - end origin)))]
+    (if (= "animate" (:mode state))
+      (let [sampled (sampled-slots context base-doc)
+            animation-id (:id (animation context base-doc))
+            base-deform (vec (or (get (:deforms sampled) (:id slot))
+                                 (repeat (data/deform-size attachment) 0.0)))
+            track (slots/deform-track base-doc animation-id (:id slot) (:time state))
+            next-deform (loop [idx 0 offset 0 acc (transient base-deform)]
+                          (if (= idx (count rest-pts))
+                            (persistent! acc)
+                            (let [bindings (nth influences idx)
+                                  total (transduce (map :weight) + 0.0 bindings)
+                                  [dx dy] (nth deltas idx)]
+                              (recur (inc idx) (+ offset (* 2 (count bindings)))
+                                     (reduce-kv (fn [a b-idx {:keys [bone weight]}]
+                                                  (if (or (zero? (double weight)) (< (abs total) 1.0e-12))
+                                                    a
+                                                    (let [[ldx ldy] (local-delta (get transforms bone) [(/ dx total) (/ dy total)])
+                                                          pos (+ offset (* 2 b-idx))]
+                                                      (-> a
+                                                          (assoc! pos (+ (double (nth base-deform pos)) (double ldx)))
+                                                          (assoc! (inc pos) (+ (double (nth base-deform (inc pos))) (double ldy)))))))
+                                                acc bindings)))))]
+        (slots/set-deform-track-keyframe base-doc animation-id track (:time state) next-deform
+                                         (interpolation-at (:keys track) (:time state) (:interpolation state))))
+      (let [offsets (mapv (fn [idx bindings]
+                            (let [total (transduce (map :weight) + 0.0 bindings)
+                                  [dx dy] (nth deltas idx)]
+                              (if (< (abs total) 1.0e-12)
+                                (mapv (fn [_] [0.0 0.0]) bindings)
+                                (mapv (fn [{:keys [bone weight]}]
+                                        (if (zero? (double weight))
+                                          [0.0 0.0]
+                                          (local-delta (get transforms bone) [(/ dx total) (/ dy total)])))
+                                      bindings))))
+                          (range (count rest-pts)) influences)
+            updated (assoc attachment :vertices
+                           (coll/into-> (mapv (fn [idx pos]
+                                                (mapv + pos (local-delta (get transforms (:bone slot)) (nth deltas idx))))
+                                              (range (count rest-pts)) (partitionv 2 (:vertices attachment)))
+                             [] cat))
+            updated (cond-> updated
+                      (:weights attachment)
+                      (assoc :weights (mapv (fn [bindings changes]
+                                              (mapv (fn [binding [dx dy]]
+                                                      (-> binding (update :x + dx) (update :y + dy)))
+                                                    bindings changes))
+                                            (:weights attachment) offsets)))]
+        (data/apply-mesh-edit base-doc (:id slot)
+                              {:mesh updated :selection (:vertices state #{})
+                               :vertex-map (mapv #(hash-map % 1.0) (range (count rest-pts)))
+                               :deform-policy :identity})))))
 
 (defn- mesh-palette-values [context doc frame]
   (let [slot (selected-slot context doc)
@@ -2041,6 +2329,32 @@
            (properties/action-grid [automatic smooth prune weld update])])
         [bones-block]))))
 
+(defn- surface-lattice-section [context]
+  (let [state @(:state context)
+        rebuild! (fn rebuild-lattice []
+                   (swap! (:state context) dissoc :lattice)
+                   (when (:lattice-enabled @(:state context))
+                     (active-lattice context (document context))))]
+    (property-section context "surface-lattice" (boolean (:lattice-enabled state))
+                      [(doto (identify! (CheckBox. (tr context "lattice-enable")) "lattice-enable")
+                         (.setSelected (boolean (:lattice-enabled state)))
+                         (.setOnAction (ui/event-handler event
+                                         (let [enabled (.isSelected ^CheckBox (.getSource event))]
+                                           (swap! (:state context) assoc :lattice-enabled enabled :lattice nil :inspector-token nil)
+                                           (when enabled (active-lattice context (document context)))))))
+                       (properties/field-row ""
+                                             [(label (tr context "lattice-cols"))
+                                              (number-field "lattice-cols" (double (:lattice-cols state 2))
+                                                            #(do (swap! (:state context) assoc :lattice-cols (long (max 1 (min 6 %))))
+                                                                 (rebuild!)))
+                                              (label (tr context "lattice-rows"))
+                                              (number-field "lattice-rows" (double (:lattice-rows state 2))
+                                                            #(do (swap! (:state context) assoc :lattice-rows (long (max 1 (min 6 %))))
+                                                                 (rebuild!)))])
+                       (doto (button context "lattice-reset" "lattice-reset" #(rebuild!))
+                         (.setMaxWidth Double/MAX_VALUE))
+                       (doto (label (tr context "lattice-help")) (.setWrapText true) (ui/add-style! "inspector-muted-label"))])))
+
 (defn- mesh-tools [context _doc slot field]
   (let [state @(:state context) attachment (:attachment slot)
         selection #(mesh-selection context attachment)
@@ -2117,7 +2431,8 @@
                                                                (mesh/mirror-weights attachment (selection) (keyword (:mirror-axis state "x")) (:mirror-origin state 0.0)
                                                                                     mapping (assoc binding :locked-bones locked))))))
                                         :mirror)
-                          (.setMaxWidth Double/MAX_VALUE))])]))
+                          (.setMaxWidth Double/MAX_VALUE))])
+     (surface-lattice-section context)]))
 
 (defn- path-inspector [context doc slot field]
   (let [attachment (:attachment slot)
@@ -2705,7 +3020,9 @@
                                         nil))
                          row-controls (cond-> [group (doto (Region.) (HBox/setHgrow Priority/ALWAYS))]
                                         key-deform (conj key-deform))]
-                     (conj controls (properties/field-row (tr context (if has-deform "mesh-animation" "property-mesh-tools")) row-controls)))
+                     (cond-> (conj controls (properties/field-row (tr context (if has-deform "mesh-animation" "property-mesh-tools")) row-controls))
+                       (and has-deform (= "mesh" attachment-type))
+                       (conj (surface-lattice-section context))))
                    controls)
         controls (if slot
                    (into controls (slot-view/management-inspector
@@ -2823,15 +3140,16 @@
   (let [state (:state context)
         panel (if (:binding @state) :weights (:rigging-panel @state :properties))
         locked (boolean (:inspector-locked @state))
-        content (column
-                  (case panel
-                    :weights (weights-inspector context doc)
-                    :skins (slot-view/skin-inspector
-                             {:document doc :tr #(tr context %) :mode (:mode @state)
-                              :change! (fn edit-skin [f] (change! context f))})
-                    (if (= :attachment (:selected-kind @state))
-                      (inactive-attachment-inspector context doc)
-                      (object-inspector context doc))))
+        content (doto (column
+                        (case panel
+                          :weights (weights-inspector context doc)
+                          :skins (slot-view/skin-inspector
+                                   {:document doc :tr #(tr context %) :mode (:mode @state)
+                                    :change! (fn edit-skin [f] (change! context f))})
+                          (if (= :attachment (:selected-kind @state))
+                            (inactive-attachment-inspector context doc)
+                            (object-inspector context doc))))
+                  (.setMinWidth 0.0))
         lock (doto (identify! (ToggleButton. "") "inspector-lock")
                (.setContentDisplay ContentDisplay/GRAPHIC_ONLY)
                (.setGraphic (properties/icon (if locked :lock-closed :lock-open)))
@@ -2848,8 +3166,9 @@
                                    :skins [:tab-skins "skins"]
                                    [:tab-properties "properties"])
         heading (doto (label (tr context panel-title))
-                  (.setMaxWidth Double/MAX_VALUE) (HBox/setHgrow Priority/ALWAYS))
+                  (.setMinWidth 0.0) (.setMaxWidth Double/MAX_VALUE) (HBox/setHgrow Priority/ALWAYS))
         header (doto (row [(properties/icon panel-icon) heading lock more])
+                 (.setMinWidth 0.0)
                  (-> .getStyleClass (.add "inspector-heading")))
         tabs (doto (row (mapv (fn [[id title icon-kind]]
                                 (doto (identify! (ToggleButton. (tr context title)) (str "rigging-" (name id)))
@@ -2857,6 +3176,7 @@
                                   (.setContentDisplay ContentDisplay/LEFT)
                                   (.setSelected (= panel id))
                                   (.setFocusTraversable false)
+                                  (.setMinWidth 0.0)
                                   (.setMaxWidth Double/MAX_VALUE) (HBox/setHgrow Priority/ALWAYS)
                                   (.setOnAction (ui/event-handler _
                                                   (when (not= panel id) (swap! state dissoc :binding))
@@ -2867,6 +3187,7 @@
                               [[:properties "properties" :tab-properties]
                                [:weights "tool-weights" :tab-weights]
                                [:skins "skins" :tab-skins]]))
+               (.setMinWidth 0.0)
                (-> .getStyleClass (.add "inspector-tabs")))
         animated (= "animate" (:mode @state))
         auto-key-on (boolean (:auto-key @state))
@@ -2897,9 +3218,11 @@
                 (.setManaged (and animated (= :properties panel)))
                 (.setVisible (and animated (= :properties panel))))
         body (doto (column [clock content])
+               (.setMinWidth 0.0)
                (ui/add-style! "inspector-body"))
         box (doto (column [header tabs body])
               (.setId "skeletal-inspector-card")
+              (.setMinWidth 0.0)
               (-> .getStylesheets (.add (or (when-let [root (:root context)] (ui/user-data root ::inspector-stylesheet))
                                             (str (io/resource "skeletal-animation-inspector.css"))))))]
     (doseq [node [content body box]] (VBox/setVgrow node (if (= :weights panel) Priority/ALWAYS Priority/NEVER)))
@@ -3245,6 +3568,15 @@
                    (commit! context updated)
                    (swap! (:state context) assoc :selected-keys selected :selected-key nil))))))
 
+(defn- cached-waveforms [context doc animation-id]
+  (when-let [cache (:waveform-cache context)]
+    (let [token [doc animation-id]]
+      (if (= token (:token @cache))
+        (:waveforms @cache)
+        (let [wfs (or (audio/animation-waveforms (:project-root context) doc animation-id 96) [])]
+          (reset! cache {:token token :waveforms wfs})
+          wfs)))))
+
 (defn- draw-timeline! [context]
   (let [^Canvas canvas (:timeline context) gc (.getGraphicsContext2D canvas)
         width (.getWidth canvas) height (.getHeight canvas)
@@ -3288,6 +3620,41 @@
       (doseq [time times :let [x (timeline-x context time)] :when (<= 180.0 x width)]
         (.setFill gc (Color/web "#e68e55"))
         (.fillPolygon gc (double-array [x (+ x 4.0) x (- x 4.0)]) (double-array [19.0 23.0 27.0 23.0]) 4)))
+    (when-let [wfs (coll/not-empty (cached-waveforms context doc (:id (animation context doc))))]
+      (when (> height 110.0)
+        (let [lane-h 30.0
+              lane-y (- height lane-h)
+              mid-y (+ lane-y (/ lane-h 2.0))]
+          (.setFill gc (Color/web "#2b3235")) (.fillRect gc 0.0 lane-y width lane-h)
+          (.setFill gc (Color/web "#8fc9be")) (.fillText gc (tr context "audio-waveform") 14.0 (+ lane-y 19.0) 158.0)
+          (.save gc) (.beginPath gc) (.rect gc 180.0 lane-y (max 0.0 (- width 180.0)) lane-h) (.clip gc)
+          (.setStroke gc (Color/web "#55c7b2")) (.setLineWidth gc 1.2)
+          (doseq [{:keys [time duration peaks]} wfs
+                  :let [n (count peaks)]
+                  :when (and (pos? n) (pos? (double duration)))]
+            (let [x0 (double (timeline-x context time))
+                  x1 (double (timeline-x context (+ (double time) (double duration))))
+                  span (max 1.0 (- x1 x0))]
+              (dotimes [i n]
+                (let [bx (+ x0 (* span (/ (+ (double i) 0.5) (double n))))
+                      amp (double (nth peaks i))
+                      half-h (max 1.0 (* amp (- (/ lane-h 2.0) 3.0)))]
+                  (when (<= 180.0 bx width)
+                    (.strokeLine gc bx (- mid-y half-h) bx (+ mid-y half-h)))))))
+          (.restore gc))))
+    (when (:loop-range-enabled state)
+      (let [clip-dur (double (or (:duration (animation context doc)) 1.0))
+            in-t (max 0.0 (min clip-dur (double (:loop-start state 0.0))))
+            out-t (max (+ in-t 0.001) (min clip-dur (double (:loop-end state clip-dur))))
+            x0 (max 180.0 (double (timeline-x context in-t)))
+            x1 (min width (double (timeline-x context out-t)))]
+        (when (> x1 x0)
+          (.setFill gc (Color/rgb 75 205 185 0.14))
+          (.fillRect gc x0 28.0 (- x1 x0) (max 0.0 (- height 28.0)))
+          (.setStroke gc (Color/web "#5dd9c1"))
+          (.setLineWidth gc 1.5)
+          (.strokeLine gc x0 0.0 x0 height)
+          (.strokeLine gc x1 0.0 x1 height))))
     (let [x (timeline-x context (:time state))]
       (when (<= 180.0 x width)
         (.setStroke gc (Color/web "#76d7d4")) (.setLineWidth gc 1.0) (.strokeLine gc x 0.0 x height)))
@@ -3835,11 +4202,12 @@
                                 x (.getX ^MouseEvent event) y (.getY ^MouseEvent event)
                                 middle (= MouseButton/MIDDLE (.getButton ^MouseEvent event))
                                 secondary (= MouseButton/SECONDARY (.getButton ^MouseEvent event))
-                                pan (or secondary (and middle (.isAltDown ^MouseEvent event)))
-                                box-select (and middle (not pan))
+                                pan (or secondary middle)
+                                box-select false
                                 primary (= MouseButton/PRIMARY (.getButton ^MouseEvent event))
                                 peer (when primary (workspace-view/hit-label (workspace-preview context doc) x y))
-                                controller (when (and primary (#{"move" "pose" "rotate" "scale" "shear"} (:tool state)))
+                                lattice-hit (when (and primary (not peer)) (hit-lattice-handle context doc x y))
+                                controller (when (and primary (not lattice-hit) (#{"move" "pose" "rotate" "scale" "shear"} (:tool state)))
                                              (control-at context doc (:transforms (evaluated-pose context doc)) x y))
                                 controller-switch (and controller (not= controller (:selected state)))
                                 axis (when (and primary (not controller-switch)) (gizmo-axis context doc x y))
@@ -3883,6 +4251,7 @@
                                 (when primary (swap! (:state context) assoc :playing false))
                                 (cond
                                   pan nil
+                                  lattice-hit nil
                                   rotation-handle nil
                                   pivot-drag nil
                                   vertex-box (swap! (:state context) assoc :selection-box {:start [x y] :current [x y] :original (if additive (:vertices state #{}) #{})}
@@ -3929,9 +4298,15 @@
                                           (let [previous (:selected-slots state #{})
                                                 selected (cond additive ((if (contains? previous hit) disj conj) previous hit)
                                                                (contains? previous hit) previous
-                                                               :else #{hit})]
+                                                               :else #{hit})
+                                                hit-slot (entity (:slots (sampled-slots context doc)) hit)
+                                                att-type (get-in hit-slot [:attachment :type])]
                                             (set-selection! context :slot (if (contains? selected hit) hit (first (sort selected))))
-                                            (swap! (:state context) assoc :selected-slots selected))
+                                            (swap! (:state context) assoc :selected-slots selected)
+                                            (when (and (= 2 (.getClickCount ^MouseEvent event)) (not additive))
+                                              (cond
+                                                (= "mesh" att-type) (select-tool! context "mesh")
+                                                (contains? #{"path" "boundingbox" "clipping"} att-type) (select-tool! context "path"))))
                                           (cond
                                             (and (not additive) (= :bone (:selected-kind state))
                                                  (selected-bone context doc)
@@ -3958,7 +4333,8 @@
                                                                                                 (nil? (selection/pick-slot
                                                                                                         (render/render-plan (render-slots context doc (sampled-slots context doc) (evaluated-pose context doc))) [x y]))))
                                                                        :last-point [x y] :brush brush :axis axis :rotation-handle rotation-handle
-                                                                       :pivot-drag pivot-drag :mesh-frame (when (or mesh-transform pivot-drag) mesh-frame)
+                                                                       :lattice-hit lattice-hit
+                                                                       :pivot-drag pivot-drag :mesh-frame (when (and (not lattice-hit) (or mesh-transform pivot-drag)) mesh-frame)
                                                                        :create-id (when create-bone (unique-id (:bones doc) "bone"))
                                                                        :keep-parent (.isShiftDown ^MouseEvent event)
                                                                        :ik-target (when (and (contains? #{"move" "pose"} (:tool state))
@@ -3991,6 +4367,16 @@
                                   target (world context x y) state @(:state context)]
                               (swap! (:state context) assoc :pointer [x y] :snap-rotation (.isShiftDown ^MouseEvent event))
                               (cond
+                                (:lattice-hit drag)
+                                (let [{:keys [col row entry]} (:lattice-hit drag)
+                                      base-lattice (:lattice entry)
+                                      updated-lattice (tools-extra/move-lattice-point base-lattice col row target)
+                                      deformed (tools-extra/evaluate-lattice updated-lattice)]
+                                  (swap! (:state context) assoc :lattice (assoc entry :lattice updated-lattice))
+                                  (attempt! context
+                                            (fn []
+                                              (let [changed (apply-lattice-deformation context document (:rest-vertices base-lattice) deformed)]
+                                                (when changed (swap! (:state context) assoc :draft changed))))))
                                 (:pivot-drag drag)
                                 (let [frame (:mesh-frame drag)
                                       nearest (first (sort-by second (mapv (fn [position]
@@ -4111,6 +4497,13 @@
                                                                 (assoc inserted :mesh (:mesh connected) :selection (:selection connected))))))))))
                              (when-not (:create-id drag)
                                (when-let [draft (:draft state)] (attempt! context #(commit-pose! context draft))))
+                             (when (:lattice-hit drag)
+                               (when-let [entry (:lattice @(:state context))]
+                                 (let [committed (document context)
+                                       slot (selected-slot context committed)
+                                       world-verts (when slot (vec (attachment-points context committed slot (:transforms (evaluated-pose context committed)))))]
+                                   (when (>= (count world-verts) 6)
+                                     (swap! (:state context) assoc-in [:lattice :lattice :rest-vertices] world-verts)))))
                              (when (and (:clear-on-click drag) (nil? (:draft state))
                                         (<= (Math/hypot (- (.getX ^MouseEvent event) (first (:start drag)))
                                                         (- (.getY ^MouseEvent event) (second (:start drag)))) 3.0))
@@ -4364,10 +4757,33 @@
                          (count (:warnings result)) " · " (tr context "warnings"))))
 
 (defn- import-file! [context ^File file]
-  (let [before (document context)]
-    (if-not (string/ends-with? (string/lower-case (.getName file)) ".spine")
-      (background-io! context #(animation-io/read-spine-file! file (:project-root context))
+  (let [before (document context)
+        lower-name (string/lower-case (.getName file))]
+    (cond
+      (or (string/ends-with? lower-name ".psd")
+          (string/ends-with? lower-name ".psb"))
+      (background-io! context #(psd/import-file! file (:project-root context))
                       #(finish-import! context before %))
+
+      (or (string/ends-with? lower-name ".dbbin")
+          (string/ends-with? lower-name ".dbproj"))
+      (background-io! context #(dragonbones/import-file! file (:project-root context))
+                      #(finish-import! context before %))
+
+      (string/ends-with? lower-name ".skel")
+      (background-io! context #(animation-io/read-skel-file! file (:project-root context))
+                      #(finish-import! context before %))
+
+      (not (string/ends-with? lower-name ".spine"))
+      (background-io! context
+                      (fn import-json-or-dragonbones []
+                        (let [parsed (json/read-str (slurp file))]
+                          (if (dragonbones/dragonbones-json? parsed)
+                            (dragonbones/import-file! file (:project-root context))
+                            (animation-io/read-spine-file! file (:project-root context)))))
+                      #(finish-import! context before %))
+
+      :else
       (background-io! context #(try (animation-io/read-independent-project! file)
                                     (catch clojure.lang.ExceptionInfo error
                                       (if (= :editor.skeletal-animation-native/unsupported (:type (ex-data error)))
@@ -4419,19 +4835,44 @@
         scale (min (/ width (.getWidth canvas)) (/ height (.getHeight canvas)))
         frozen (assoc context :state (atom (assoc state :mode "animate" :playing false :animation animation
                                                   :zoom (* scale (:zoom state)) :pan-x (* scale (:pan-x state)) :pan-y (* scale (:pan-y state))))
-                      :pose-cache (atom nil))]
+                      :pose-cache (atom nil))
+        mixer-config (when (:mixer-enabled state) (get-in state [:mixer-state :configuration]))
+        mixer-atom (when mixer-config (atom {:state (mixing/create-state doc mixer-config) :last-time 0.0}))
+        audio-tracks (when (contains? #{"mp4" "webm"} format)
+                       (let [ev-frames (get-in (events/prepare-playback doc) [:animations animation :frames] [])]
+                         (coll/into-> ev-frames []
+                           (keep (fn [frame]
+                                   (when-not (string/blank? (:audio frame))
+                                     (try
+                                       (when-let [f (audio/resolve-file (:project-root context) doc (:audio frame))]
+                                         {:file (.getAbsolutePath ^File f)
+                                          :time (double (:time frame 0.0))
+                                          :volume (double (:volume frame 1.0))})
+                                       (catch Exception _ nil))))))))]
     (background-io! context
                     (fn export-frames []
                       (if (= "atlas" format)
-                        (atlas/export! doc (:project-root context) (io/file (:project-root context) destination) {:page-width width :page-height height :padding 2 :extrude 1})
+                        (atlas/export! doc (:project-root context) (io/file (:project-root context) destination)
+                                       {:page-width width :page-height height :padding 2 :extrude 1
+                                        :trim (boolean (:atlas-trim state))
+                                        :rotate (boolean (:atlas-rotate state))
+                                        :pma (boolean (:atlas-pma state))
+                                        :pot (boolean (:atlas-pot state))})
                         (preview-export/export! (io/file (:project-root context) destination)
-                                                {:format (keyword format) :duration duration :fps (:fps state) :width width :height height :animation animation}
+                                                (cond-> {:format (keyword format) :duration duration :fps (:fps state) :width width :height height :animation animation}
+                                                  (pos? (count audio-tracks)) (assoc :audio-tracks audio-tracks))
                                                 (fn render-frame [time]
                                                   (swap! (:state frozen) assoc :time time)
-                                                  (let [sampled (slots/sample-slots doc animation time)
-                                                        result (data/evaluate-pose-with-slots-state doc animation time @(:pose-cache frozen) slots/sample-slots)]
-                                                    (reset! (:pose-cache frozen) (:state result))
-                                                    (render/render-image width height (render-slots frozen doc sampled (:pose result))))))))
+                                                  (if mixer-atom
+                                                    (let [{m-state :state prev-t :last-time} @mixer-atom
+                                                          dt (max 0.0 (- (double time) (double prev-t)))
+                                                          sample (mixing/advance-state doc m-state dt)]
+                                                      (reset! mixer-atom {:state (:state sample) :last-time time})
+                                                      (render/render-image width height (render-slots frozen doc sample (:pose sample))))
+                                                    (let [sampled (slots/sample-slots doc animation time)
+                                                          result (data/evaluate-pose-with-slots-state doc animation time @(:pose-cache frozen) slots/sample-slots)]
+                                                      (reset! (:pose-cache frozen) (:state result))
+                                                      (render/render-image width height (render-slots frozen doc sampled (:pose result)))))))))
                     (fn preview-exported [result]
                       (workspace/resource-sync! (:workspace context))
                       (message! context (str (tr context "exported") " " (:directory result)))))))
@@ -4659,32 +5100,96 @@
                                                     [(navigation/channel-id track) (:time key)])))))))
      :animation-name (:id (animation context doc)) :entity-name (if (navigation/single-node? state) (:selected state) (tr context "all-nodes")) :fps (:fps state)
      :labels (into (coll/into-> ["linear" "stepped" "bezier" "smooth" "flat" "ease-in" "ease-out" "frame" "auto" "filter"
+                                 "preset" "tangent-mode"
                                  "x" "y" "rotation" "scale-x" "scale-y" "shear-x" "shear-y"] {}
                      (map (fn [id] [id (tr context (str "curve-" id))])))
                    (mapv (fn [track] [(navigation/channel-id track) (track-title context track)]) (timeline-tracks context doc)))
-     :channels (coll/into-> (timeline-tracks context doc) []
-                 (keep (fn [track]
-                         (when (pos? (count (:keys track)))
-                           (let [property (:property track)
-                                 slot (entity (:slots doc) (:slot track))
-                                 discrete (or (:inherit track) (:sequence track) (:event track) (:slot-animation track) (:draw-order track)
-                                              (contains? #{"deform" "reset"} property))]
-                             {:property (navigation/channel-id track)
-                              :property-name property
-                              :label (if discrete (track-title context track) (tr context (str "curve-" property)))
-                              :discrete (boolean discrete)
-                              :owner (or (:bone track) (:bone slot) (:slot track) (:ik track) (:path track) (:transform track) (:physics track) "")
-                              :keys (if (= "IK mix" property) (mapv #(assoc % :value (:mix %)) (:keys track)) (:keys track))})))))
+     :channels (let [anim-id (:id (animation context doc))
+                     base-channels
+                     (coll/into-> (timeline-tracks context doc) []
+                       (keep (fn [track]
+                               (when (pos? (count (:keys track)))
+                                 (let [property (:property track)
+                                       slot (entity (:slots doc) (:slot track))
+                                       discrete (or (:inherit track) (:sequence track) (:event track) (:slot-animation track) (:draw-order track)
+                                                    (contains? #{"deform" "reset"} property))]
+                                   {:property (navigation/channel-id track)
+                                    :property-name property
+                                    :label (if discrete (track-title context track) (tr context (str "curve-" property)))
+                                    :discrete (boolean discrete)
+                                    :owner (or (:bone track) (:bone slot) (:slot track) (:ik track) (:path track) (:transform track) (:physics track) "")
+                                    :keys (if (= "IK mix" property) (mapv #(assoc % :value (:mix %)) (:keys track)) (:keys track))})))))
+                     slot-ids (cond-> (coll/into-> (timeline-tracks context doc) #{} (keep :slot))
+                                (= :slot (:selected-kind state)) (conj (:selected state)))
+                     color-channels (when anim-id
+                                      (coll/into-> (sort slot-ids) []
+                                        (mapcat #(curve-view/slot-color-channels doc anim-id %))))]
+                 (into base-channels color-channels))
      :keys keys :duration (or (:duration (animation context doc)) 1.0)
      :time (:time state) :selected-time (or time (:time (first keys)))}))
 
+(defn- update-slot-color-curve [doc animation-id channel-id key-time curve]
+  (let [sep (string/last-index-of (str channel-id) ":")
+        slot-id (when sep (subs channel-id 0 sep))
+        ch-id (when sep (subs channel-id (inc sep)))
+        ch-meta (get {"color-r" {:tracks ["rgba" "rgb"] :index 0}
+                      "color-g" {:tracks ["rgba" "rgb"] :index 1}
+                      "color-b" {:tracks ["rgba" "rgb"] :index 2}
+                      "color-a" {:tracks ["rgba" "alpha"] :index 3}
+                      "light-r" {:tracks ["rgba2" "rgb2"] :index 0}
+                      "light-g" {:tracks ["rgba2" "rgb2"] :index 1}
+                      "light-b" {:tracks ["rgba2" "rgb2"] :index 2}
+                      "light-a" {:tracks ["rgba2"] :index 3}
+                      "dark-r" {:tracks ["rgba2" "rgb2"] :index 4}
+                      "dark-g" {:tracks ["rgba2" "rgb2"] :index 5}
+                      "dark-b" {:tracks ["rgba2" "rgb2"] :index 6}}
+                     ch-id)]
+    (if-not (and slot-id ch-meta (:spine-source doc))
+      doc
+      (let [src (json/read-str (:spine-source doc))
+            slot-tracks (get-in src ["animations" animation-id "slots" slot-id])
+            track-key (coll/first-where #(coll/not-empty (get slot-tracks %)) (:tracks ch-meta))]
+        (if-not track-key
+          doc
+          (let [ch-count (case track-key "rgba" 4 "rgb" 3 "alpha" 1 "rgba2" 7 "rgb2" 6 1)
+                ch-idx (if (= track-key "alpha") 0 (:index ch-meta))
+                frames (get slot-tracks track-key)
+                updated-frames
+                (mapv (fn [idx frame]
+                        (if (not (< (abs (- (double (get frame "time" 0.0)) (double key-time))) 1.0e-5))
+                          frame
+                          (cond
+                            (= "stepped" curve) (assoc frame "curve" "stepped")
+                            (= "linear" curve) (dissoc frame "curve")
+                            (vector? curve)
+                            (let [next-frame (get frames (inc idx))
+                                  t0 (double (get frame "time" 0.0))
+                                  t1 (double (get next-frame "time" (+ t0 1.0)))
+                                  existing (get frame "curve")
+                                  base-vec (if (and (vector? existing) (= (* 4 ch-count) (count existing)))
+                                             existing
+                                             (vec (mapcat (fn [_] [(+ t0 (/ (- t1 t0) 3.0)) 0.5
+                                                                   (+ t0 (* 2.0 (/ (- t1 t0) 3.0))) 0.5])
+                                                          (range ch-count))))
+                                  offset (* 4 ch-idx)]
+                              (assoc frame "curve"
+                                     (-> base-vec
+                                         (assoc offset (double (nth curve 0))
+                                                (+ offset 1) (double (nth curve 1))
+                                                (+ offset 2) (double (nth curve 2))
+                                                (+ offset 3) (double (nth curve 3))))))
+                            :else frame)))
+                      (range (count frames)) frames)]
+            (assoc doc :spine-source (json/write-str (assoc-in src ["animations" animation-id "slots" slot-id track-key] updated-frames) :escape-slash false))))))))
+
 (defn- update-curve [context doc key curve]
   (let [state @(:state context)
-        [property _] (if-let [track (:track key)] [track nil] (or (:selected-key state) [(:property state) nil]))
-        track (coll/first-where #(= property (navigation/channel-id %)) (timeline-tracks context doc))
+        [raw-property _] (if-let [track (:track key)] [track nil] (or (:selected-key state) [(:property state) nil]))
+        track (coll/first-where #(= raw-property (navigation/channel-id %)) (timeline-tracks context doc))
         property (:property track)
         id (:id (animation context doc))]
     (cond
+      (nil? track) (update-slot-color-curve doc id raw-property (:time key) curve)
       (:physics track) (data/set-physics-keyframe doc id (:physics track) property (:time key) (:value key) (if (vector? curve) {:type "bezier" :curve curve} curve))
       (:path track) (data/set-path-keyframe doc id (:path track) property (:time key) (:value key) (if (vector? curve) {:type "bezier" :curve curve} curve))
       (:transform track) (data/set-transform-keyframe doc id (:transform track) property (:time key) (:value key) (if (vector? curve) {:type "bezier" :curve curve} curve))
@@ -4821,14 +5326,20 @@
                     base (if (or (:mixer-enabled state) (zero? start-time)) base
                              (:state (mixing/seek-state doc base start-time)))
                     index (long (:mixer-index state 1))
-                    entry {:animation (or (:mix-overlay state) (:id (animation context doc)))
-                           :alpha (:mix-alpha state 1.0) :loop (:loop state) :blend (keyword (:mixer-blend state "replace"))
-                           :reverse (:mixer-reverse state false) :hold-previous (:mixer-hold state false)
-                           :shortest-rotation (:mixer-shortest state false)
-                           :animation-start (:mixer-start state 0.0)
-                           :animation-end (or (:mixer-end state)
-                                              (:duration (entity (:animations doc) (or (:mix-overlay state) (:id (animation context doc))))))
-                           :time-scale (:mixer-speed state 1.0) :mix-duration (:mix-duration state 0.25) :delay (:mixer-delay state 0.0)}
+                    mask-bones (coll/into-> (string/split (str (or (:mixer-bone-mask state) "")) #",") []
+                                 (map string/trim)
+                                 (remove string/blank?))
+                    entry (cond-> {:animation (or (:mix-overlay state) (:id (animation context doc)))
+                                   :alpha (:mix-alpha state 1.0) :loop (:loop state) :blend (keyword (:mixer-blend state "replace"))
+                                   :reverse (:mixer-reverse state false) :hold-previous (:mixer-hold state false)
+                                   :shortest-rotation (:mixer-shortest state false)
+                                   :animation-start (:mixer-start state 0.0)
+                                   :animation-end (or (:mixer-end state)
+                                                      (:duration (entity (:animations doc) (or (:mix-overlay state) (:id (animation context doc))))))
+                                   :time-scale (:mixer-speed state 1.0) :mix-duration (:mix-duration state 0.25) :delay (:mixer-delay state 0.0)}
+                            (pos? (count mask-bones))
+                            (assoc :bone-mask mask-bones
+                                   :include-descendants (boolean (:mixer-include-descendants state true))))
                     updated (case command
                               :set (mixing/set-track doc base index entry)
                               :queue (mixing/queue-track doc base index entry)
@@ -4922,7 +5433,7 @@
         preview-attachment (when (= :slot (:selected-kind state))
                              (select-keys (entity (:slots (sampled-slots context doc)) (:selected state))
                                           [:preview-attachment-key :preview-editable-attachment]))
-        inspector-token [doc preview-attachment (:tree-selection state) (:selected-attachment state) (:selected-kind state) (:selected state) (:vertex state) (:vertices state) (:weight-bone state) (:weight-bones state) (:weight-picked-bones state) (:mesh-mode state) (:brush-mode state) (:auto-key state) (:weight-clipboard state) (:rigging-panel state) (:binding state) (:locked-bones state) (:mode state) (:animation state) (when-not (:playing state) (:time state))]]
+        inspector-token [doc preview-attachment (:tree-selection state) (:selected-attachment state) (:selected-kind state) (:selected state) (:vertex state) (:vertices state) (:weight-bone state) (:weight-bones state) (:weight-picked-bones state) (:mesh-mode state) (:brush-mode state) (:auto-key state) (:weight-clipboard state) (:rigging-panel state) (:binding state) (:locked-bones state) (:lattice-enabled state) (:lattice-cols state) (:lattice-rows state) (:mode state) (:animation state) (when-not (:playing state) (:time state))]]
     (when (and (nil? (:drag state)) (not= doc (:compatibility-document state)))
       (let [issues (coll/into-> (project/documents doc) [] (mapcat #(animation-io/export-compatibility (:document %))))]
         (swap! (:state context) assoc :export-compatibility issues :compatibility-document doc)
@@ -5014,6 +5525,19 @@
       (swap! (:state context) assoc :refreshing true)
       (.setValue ^ComboBox (:mode-choice context) (:mode @(:state context)))
       (swap! (:state context) assoc :refreshing false))
+    (when-let [^Button mode-btn (:mode-button context)]
+      (let [animate? (= "animate" (:mode @(:state context)))
+            expected (tr context (if animate? "mode-animate" "mode-setup"))
+            classes (.getStyleClass mode-btn)]
+        (when (not= expected (.getText mode-btn))
+          (.setText mode-btn expected))
+        (if animate?
+          (when-not (.contains classes "mode-animate") (.add classes "mode-animate"))
+          (.remove classes "mode-animate"))))
+    (when-let [^ToggleButton ghost-btn (:ghost-top-button context)]
+      (let [on? (boolean (:ghosting @(:state context)))]
+        (when (not= on? (.isSelected ghost-btn))
+          (.setSelected ghost-btn on?))))
     (when (not= (:tool @(:state context)) (.getValue ^ComboBox (:tool-choice context)))
       (swap! (:state context) assoc :refreshing true)
       (.setValue ^ComboBox (:tool-choice context) (:tool @(:state context)))
@@ -5095,7 +5619,7 @@
     (.setText ^Label (:time-label context) (format "%.3f s" (double (:time @(:state context)))))
     (.setText ^Button (:play-button context) (tr context (if (:playing @(:state context)) "pause" "play")))
     (let [state @(:state context)
-          token [doc (select-keys state [:selected-kind :selected :selected-bones :selected-slots :vertex :vertices :mesh-edge :mesh-pivot :selection-box :bone-selection-box :slot-selection-box :pointer :brush-mode :brush-radius :weight-bone :weight-bones :weight-pies :weight-overlay :weight-selected-only :binding :tool :coordinate-space :mode :time :zoom :pan-x :pan-y :show-bones :show-images :show-names :hidden-bones :hidden-slots :animation :reference-image :reference-opacity :ghosting :show-workspace-peers :playing :mixer-enabled :mixer-state :mix-state :mix-enabled :mix-overlay :mix-alpha :mix-transition :preview-time])
+          token [doc (select-keys state [:selected-kind :selected :selected-bones :selected-slots :vertex :vertices :mesh-edge :mesh-pivot :selection-box :bone-selection-box :slot-selection-box :pointer :brush-mode :brush-radius :weight-bone :weight-bones :weight-pies :weight-overlay :weight-selected-only :binding :tool :coordinate-space :mode :time :zoom :pan-x :pan-y :show-bones :show-images :show-names :hidden-bones :hidden-slots :animation :reference-image :reference-opacity :ghosting :ghost-before :ghost-after :ghost-step :ghost-opacity :ghost-while-playing :ghost-selected-only :show-workspace-peers :peer-animations :sync-peer-animations :peer-animation-override :pinned-skins :lattice-enabled :lattice :playing :mixer-enabled :mixer-state :mix-state :mix-enabled :mix-overlay :mix-alpha :mix-transition :preview-time])
                  (.getWidth ^Canvas (:canvas context)) (.getHeight ^Canvas (:canvas context))]
           timeline-token [doc (select-keys state [:selected-kind :selected :selected-bones :selected-slots :animation :time :timeline-pan :timeline-zoom :selected-key :selected-keys :key-selection-box :physics-scope])
                           (.getWidth ^Canvas (:timeline context)) (.getHeight ^Canvas (:timeline context))]
@@ -5177,7 +5701,7 @@
                   :read-ruler! (fn read-animation-ruler []
                                  (assoc (curve-state context) :view-range ((:view-range (:curve context)))))
                   :graph-visible? (fn graph-visible? []
-                                    (= 0 (.getSelectedIndex (.getSelectionModel ^TabPane (first (.getChildren ^VBox (:animation-dock context)))))))
+                                    (= 1 (.getSelectedIndex (.getSelectionModel ^TabPane (first (.getChildren ^VBox (:animation-dock context)))))))
                   :actions (merge (graph-toolbar-actions context) {:cut (fn cut-keys []
                                                                           (when (pos? (count (selected-key-refs context (document context))))
                                                                             (copy-keys! context) (delete-key! context)))
@@ -5203,16 +5727,592 @@
   (when-let [result (attempt!
                       context
                       (fn export-runtime-assets []
-                        (let [result (animation-io/export-project!
-                                       (baseline-document context)
-                                       (:project-root context) target-dir)
+                        (let [state @(:state context)
+                              doc (baseline-document context)
+                              lint-summary (linter/summarize (linter/lint-document doc (:project-root context)))
+                              options {:format (keyword (or (:export-format state) "json"))
+                                       :emit-two-color-material (boolean (:export-two-color-material state))
+                                       :emit-runtime-helper (boolean (:export-runtime-helper state))
+                                       :emit-native-extension (boolean (:export-native-extension state))
+                                       :create-go-bones (not (false? (:export-create-go-bones state)))}
+                              result (animation-io/export-project-with-options!
+                                       doc (:project-root context) target-dir options)
                               paths (coll/into-> (into (:files result) (:texture-files result)) #{}
                                       (map #(resource/file->proj-path (:project-root context) %)))]
                           ((requiring-resolve 'editor.craft-project/safe-refresh!) (:project context) paths)
-                          result)))]
+                          (cond-> result
+                            (pos? (:errors lint-summary))
+                            (update :warnings conj (str "Rig Health Check detected " (:errors lint-summary) " error(s); open Rig Health Check… to inspect."))))))]
     (message! context (str (tr context "exported") " " (:spinescene result)
                            (when (pos? (count (:warnings result)))
                              (str " · " (coll/join-to-string " · " (:warnings result))))))))
+
+(defn- export-workspace-batch-ui!
+  [context target-dir]
+  (when-let [result (attempt!
+                      context
+                      (fn export-batch []
+                        (let [state @(:state context)
+                              options {:format (keyword (or (:export-format state) "json"))
+                                       :emit-two-color-material (boolean (:export-two-color-material state))
+                                       :emit-runtime-helper (boolean (:export-runtime-helper state))
+                                       :emit-native-extension (boolean (:export-native-extension state))
+                                       :create-go-bones (not (false? (:export-create-go-bones state)))}
+                              result (animation-io/export-workspace-batch!
+                                       (baseline-document context) (:project-root context) target-dir options)
+                              paths (coll/into-> (:files result) #{}
+                                      (map #(resource/file->proj-path (:project-root context) %)))]
+                          ((requiring-resolve 'editor.craft-project/safe-refresh!) (:project context) paths)
+                          result)))]
+    (message! context (str (tr context "exported") " " (:count result) " skeleton(s)"
+                           (when (pos? (count (:warnings result)))
+                             (str " · " (coll/join-to-string " · " (:warnings result))))))))
+
+(defn- open-live-preview-window!
+  "Open an independent non-modal floating preview Stage that continuously plays
+  the current skeleton (including multi-track mixer and Physics 4.2) while the
+  main viewport remains free for Setup / vertex / weight editing."
+  [context]
+  (let [stage (Stage.)
+        preview-canvas (Canvas. 420.0 360.0)
+        playing (atom true)
+        speed (atom 1.0)
+        zoom-factor (atom 0.75)
+        bg-mode (atom "Checkerboard")
+        init-doc (try (document context) (catch Exception _ nil))
+        init-anims (mapv :id (:animations init-doc))
+        init-skins (let [s (vec (data/skin-names init-doc))] (if (seq s) s ["default"]))
+        selected-anim (atom (or (:animation @(:state context)) (first init-anims)))
+        selected-skin (atom (or (:active-skin init-doc) (first init-skins) "default"))
+        show-overlay (atom false)
+        sim-time (atom 0.0)
+        last-ns (atom 0)
+        pose-cache (atom nil)
+        play-btn (Button. (tr context "pause"))
+        ^ComboBox anim-combo (doto (ComboBox. (FXCollections/observableArrayList ^java.util.Collection init-anims))
+                               (.setPrefWidth 100.0))
+        ^ComboBox skin-combo (doto (ComboBox. (FXCollections/observableArrayList ^java.util.Collection init-skins))
+                               (.setPrefWidth 95.0))
+        ^ComboBox bg-combo (doto (ComboBox. (FXCollections/observableArrayList ^java.util.Collection ["Checkerboard" "Dark" "Light" "Green"]))
+                             (.setPrefWidth 100.0))
+        ^CheckBox overlay-box (CheckBox. (tr context "preview-overlay"))
+        speed-slider (doto (Slider. 0.1 2.0 1.0) (.setPrefWidth 70.0))
+        zoom-slider (doto (Slider. 0.2 2.5 0.75) (.setPrefWidth 70.0))
+        _ (when @selected-anim (.setValue anim-combo @selected-anim))
+        _ (when @selected-skin (.setValue skin-combo @selected-skin))
+        _ (.setValue bg-combo "Checkerboard")
+        bar (doto (HBox. 6.0 (into-array Node [play-btn anim-combo skin-combo bg-combo overlay-box
+                                               (label "x") speed-slider
+                                               (label (tr context "preview-zoom")) zoom-slider]))
+              (.setAlignment Pos/CENTER_LEFT)
+              (.setPadding (Insets. 6.0)))
+        canvas-host (doto (StackPane. (into-array Node [preview-canvas])) (.setMinSize 160.0 160.0))
+        root (doto (BorderPane.) (.setTop bar) (.setCenter canvas-host))
+        draw-bg! (fn [^GraphicsContext gc ^double w ^double h mode]
+                   (case mode
+                     "Dark" (do (.setFill gc (Color/web "#222426")) (.fillRect gc 0.0 0.0 w h))
+                     "Light" (do (.setFill gc (Color/web "#e4e7ea")) (.fillRect gc 0.0 0.0 w h))
+                     "Green" (do (.setFill gc (Color/web "#00b140")) (.fillRect gc 0.0 0.0 w h))
+                     (let [tile 16.0
+                           cols (int (Math/ceil (/ w tile)))
+                           rows (int (Math/ceil (/ h tile)))]
+                       (dotimes [r rows]
+                         (dotimes [c cols]
+                           (.setFill gc (Color/web (if (even? (+ r c)) "#35373a" "#2b2d30")))
+                           (.fillRect gc (* c tile) (* r tile) tile tile))))))
+        timer (proxy [AnimationTimer] []
+                (handle [^long now]
+                  (let [prev @last-ns
+                        dt (if (and (pos? prev) @playing)
+                             (min 0.1 (* @speed (/ (double (- now prev)) 1.0e9)))
+                             0.0)
+                        _ (reset! last-ns now)
+                        raw-doc (try (document context) (catch Exception _ nil))
+                        doc (if (and raw-doc @selected-skin (not= @selected-skin (:active-skin raw-doc)))
+                              (try (data/select-skin raw-doc @selected-skin) (catch Exception _ raw-doc))
+                              raw-doc)
+                        st @(:state context)
+                        w (max 1.0 (.getWidth preview-canvas))
+                        h (max 1.0 (.getHeight preview-canvas))
+                        gc (.getGraphicsContext2D preview-canvas)]
+                    (draw-bg! gc w h @bg-mode)
+                    (when doc
+                      (let [clip (or (coll/first-where #(= @selected-anim (:id %)) (:animations doc))
+                                     (animation context doc)
+                                     (first (:animations doc)))
+                            anim-id (:id clip)
+                            dur (double (or (:duration clip) 1.0))
+                            t (if (pos? dur) (mod (+ @sim-time dt) dur) 0.0)
+                            _ (reset! sim-time t)
+                            zoom (* (double @zoom-factor) (double (:zoom st 1.0)))
+                            pan-x (* 0.5 w)
+                            pan-y (* 0.65 h)
+                            preview-ctx (assoc context
+                                          :state (atom (assoc st :mode "animate" :time t :zoom zoom
+                                                              :pan-x pan-x :pan-y pan-y)))
+                            sampled (if (:mixer-enabled st)
+                                      (or (:mixer-sample st) (slots/sample-slots doc anim-id t))
+                                      (slots/sample-slots doc anim-id t))
+                            pose (if (:mixer-enabled st)
+                                   (or (get-in st [:mixer-sample :pose])
+                                       (data/evaluate-pose-with-slots doc anim-id t slots/sample-slots))
+                                   (let [res (data/evaluate-pose-with-slots-state doc anim-id t @pose-cache slots/sample-slots)]
+                                     (reset! pose-cache (:state res))
+                                     (:pose res)))
+                            img (render/render-image (int w) (int h) (render-slots preview-ctx doc sampled pose))]
+                        (when img
+                          (.drawImage gc (SwingFXUtils/toFXImage img nil) 0.0 0.0))
+                        (when @show-overlay
+                          (let [transforms (or (:transforms pose) (constraints/world-transforms (:bones pose)))
+                                pose-bones (or (:bones pose) (:bones doc))
+                                to-sx (fn [^double wx] (+ pan-x (* wx zoom)))
+                                to-sy (fn [^double wy] (- pan-y (* wy zoom)))]
+                            (.setStroke gc (Color/web "#78e8ed"))
+                            (.setLineWidth gc 1.5)
+                            (doseq [b pose-bones
+                                    :let [m (get transforms (:id b))
+                                          [x0 y0] (geometry/transform-point m [0.0 0.0])
+                                          [x1 y1] (geometry/transform-point m [(double (:length b 0.0)) 0.0])]]
+                              (.strokeLine gc (to-sx x0) (to-sy y0) (to-sx x1) (to-sy y1))
+                              (.fillOval gc (- (to-sx x0) 2.5) (- (to-sy y0) 2.5) 5.0 5.0))
+                            (.setStroke gc (Color/web "#60f000"))
+                            (doseq [sl (:slots sampled)
+                                    :let [att (:attachment sl)]
+                                    :when (and (= "boundingbox" (:type att)) (seq (:vertices att)))]
+                              (let [m (get transforms (:bone sl))
+                                    pts (mapv (fn [[vx vy]]
+                                                (let [[wx wy] (geometry/transform-point m [(double vx) (double vy)])]
+                                                  [(to-sx wx) (to-sy wy)]))
+                                              (:vertices att))
+                                    xs (double-array (mapv first pts))
+                                    ys (double-array (mapv second pts))]
+                                (.strokePolygon gc xs ys (count pts)))))))))))]
+    (.bind (.widthProperty preview-canvas) (.widthProperty canvas-host))
+    (.bind (.heightProperty preview-canvas) (.heightProperty canvas-host))
+    (.setOnAction play-btn
+                  (ui/event-handler _
+                    (let [next-playing (swap! playing not)]
+                      (.setText play-btn (tr context (if next-playing "pause" "play"))))))
+    (.setOnAction anim-combo
+                  (ui/event-handler _
+                    (when-let [v (.getValue anim-combo)]
+                      (reset! selected-anim (str v))
+                      (reset! sim-time 0.0)
+                      (reset! pose-cache nil))))
+    (.setOnAction skin-combo
+                  (ui/event-handler _
+                    (when-let [v (.getValue skin-combo)]
+                      (reset! selected-skin (str v))
+                      (reset! pose-cache nil))))
+    (.setOnAction bg-combo
+                  (ui/event-handler _
+                    (when-let [v (.getValue bg-combo)]
+                      (reset! bg-mode (str v)))))
+    (.setOnAction overlay-box
+                  (ui/event-handler _
+                    (reset! show-overlay (.isSelected overlay-box))))
+    (.addListener (.valueProperty speed-slider)
+                  (reify ChangeListener (changed [_ _ _ v] (reset! speed (double v)))))
+    (.addListener (.valueProperty zoom-slider)
+                  (reify ChangeListener (changed [_ _ _ v] (reset! zoom-factor (double v)))))
+    (.setTitle stage (tr context "live-preview-window"))
+    (when-let [owner (some-> ^Node (:root context) .getScene .getWindow)]
+      (.initOwner stage owner))
+    (.setScene stage (Scene. root 680.0 440.0))
+    (.setOnHidden stage (ui/event-handler _ (.stop timer)))
+    (.start timer)
+    (.show stage)
+    stage))
+
+(defn- open-rig-health-dialog! [context]
+  (let [issues-atom (atom (linter/lint-document (document context) (:project-root context)))
+        dialog (Dialog.)
+        ^Label summary-lbl (label "")
+        ^ListView list-view (doto (ListView.) (.setPrefSize 540.0 260.0))
+        refresh-issues! (fn []
+                          (let [issues (linter/lint-document (document context) (:project-root context))
+                                {:keys [errors warnings infos]} (linter/summarize issues)
+                                ^java.util.Collection labels (mapv (fn [{:keys [severity message]}]
+                                                                     (str "[" (string/upper-case (name severity)) "] " message))
+                                                                   issues)]
+                            (reset! issues-atom issues)
+                            (.setText summary-lbl
+                                      (if (zero? (count issues))
+                                        (tr context "rig-health-clean")
+                                        (str "Errors: " errors " · Warnings: " warnings " · Info: " infos)))
+                            (.setAll (.getItems list-view) labels)))
+        quick-fix-btn (doto (Button. (tr context "rig-health-quick-fix"))
+                        (.setOnAction (ui/event-handler _
+                                        (attempt! context
+                                                  (fn apply-quick-fix []
+                                                    (let [res (linter/quick-fix-document (document context))]
+                                                      (when (seq (:fixes res))
+                                                        (change! context (fn [_] (:document res)))
+                                                        (message! context (coll/join-to-string " · " (mapv :message (:fixes res)))))
+                                                      (refresh-issues!)))))))]
+    (refresh-issues!)
+    (.addListener (.selectedIndexProperty (.getSelectionModel list-view))
+                  (reify ChangeListener
+                    (changed [_ _ _ idx]
+                      (let [i (int idx)
+                            issues @issues-atom]
+                        (when (and (>= i 0) (< i (count issues)))
+                          (let [{:keys [kind id]} (nth issues i)]
+                            (when (and kind id (contains? #{:bone :slot :event} kind))
+                              (set-selection! context kind id))))))))
+    (.setTitle dialog (tr context "rig-health-check"))
+    (.setContent (.getDialogPane dialog) (column [(row [summary-lbl quick-fix-btn]) list-view]))
+    (.addAll (.getButtonTypes (.getDialogPane dialog)) ^java.util.Collection [ButtonType/CLOSE])
+    (.showAndWait dialog)))
+
+(defn- open-nested-attachments-dialog! [context]
+  (let [doc (document context)
+        bone-ids (mapv :id (:bones doc))
+        initial (mapv (fn [entry]
+                        {:id (or (:id entry) (:child-armature entry) "child_armature")
+                         :bone (or (:bone entry) (first bone-ids) "root")
+                         :spinemodel (or (:spinemodel entry) (str "/" (or (:child-armature entry) "child") ".spinemodel"))})
+                      (:nested-armatures doc))
+        entries (atom initial)
+        dialog (Dialog.)
+        ^ListView list-view (doto (ListView.) (.setPrefSize 480.0 160.0))
+        refresh-list! (fn []
+                        (let [^java.util.Collection items (mapv (fn [{:keys [id bone spinemodel]}]
+                                                                  (str bone "  →  " id " (" spinemodel ")"))
+                                                                @entries)]
+                          (.setAll (.getItems list-view) items)))
+        ^ComboBox bone-combo (doto (ComboBox. (FXCollections/observableArrayList ^java.util.Collection bone-ids))
+                               (.setPrefWidth 130.0))
+        _ (when (seq bone-ids) (.setValue bone-combo (first bone-ids)))
+        id-field (doto (TextField. "child_weapon") (.setPrefWidth 110.0))
+        model-field (doto (TextField. "/weapon/weapon.spinemodel") (.setPrefWidth 190.0))
+        parent-model-field (doto (TextField. (str "/" (:name doc) "/" (:name doc) ".spinemodel")) (.setPrefWidth 240.0))
+        out-dir-field (doto (TextField. (str (:name doc) "_nested")) (.setPrefWidth 160.0))
+        add-btn (doto (Button. "+")
+                  (.setOnAction (ui/event-handler _
+                                  (let [b (str (or (.getValue bone-combo) "root"))
+                                        cid (string/trim (.getText id-field))
+                                        m (string/trim (.getText model-field))]
+                                    (when (and (not (string/blank? cid)) (not (string/blank? m)))
+                                      (swap! entries conj {:id cid :bone b :spinemodel m})
+                                      (refresh-list!))))))
+        del-btn (doto (Button. "-")
+                  (.setOnAction (ui/event-handler _
+                                  (let [idx (.getSelectedIndex (.getSelectionModel list-view))]
+                                    (when (and (>= idx 0) (< idx (count @entries)))
+                                      (swap! entries (fn [v] (into (subvec v 0 idx) (subvec v (inc idx)))))
+                                      (refresh-list!))))))
+        export-btn (doto (Button. (tr context "nested-export-collection"))
+                     (.setOnAction (ui/event-handler _
+                                     (attempt! context
+                                               (fn export-nested []
+                                                 (let [res (animation-io/export-nested-collection!
+                                                             (:project-root context)
+                                                             (.getText out-dir-field)
+                                                             (:name doc)
+                                                             (.getText parent-model-field)
+                                                             @entries)]
+                                                   (change! context #(assoc % :nested-armatures @entries))
+                                                   (workspace/resource-sync! (:workspace context))
+                                                   (message! context (str (tr context "exported") " " (:collection res)))))))))
+        _ (refresh-list!)
+        content (column [(doto (label (tr context "nested-help")) (.setWrapText true))
+                         (row [(label "Parent") parent-model-field (label "Dir") out-dir-field])
+                         (row [bone-combo id-field model-field add-btn del-btn])
+                         list-view
+                         export-btn])]
+    (.setTitle dialog (tr context "nested-attachments"))
+    (.setContent (.getDialogPane dialog) content)
+    (.addAll (.getButtonTypes (.getDialogPane dialog)) ^java.util.Collection [ButtonType/CLOSE])
+    (.showAndWait dialog)))
+
+(defn- open-retarget-dialog! [context]
+  (let [ws-docs (project/documents (baseline-document context))
+        skel-names (mapv :name ws-docs)
+        by-name (into {} (map (juxt :name :document)) ws-docs)
+        ^Dialog dialog (Dialog.)
+        ^ComboBox src-skel-combo (doto (ComboBox. (FXCollections/observableArrayList ^java.util.Collection skel-names))
+                                   (.setPrefWidth 200.0))
+        ^ComboBox src-anim-combo (doto (ComboBox.) (.setPrefWidth 200.0))
+        ^TextField target-anim-field (doto (TextField. "") (.setPrefWidth 200.0))
+        ^TextField strip-field (doto (TextField. "") (.setPrefWidth 120.0))
+        ^TextField add-field (doto (TextField. "") (.setPrefWidth 120.0))
+        refresh-anims! (fn [skel-name]
+                         (let [src-doc (get by-name skel-name)
+                               anim-ids (mapv :id (:animations src-doc))
+                               ^java.util.Collection items anim-ids]
+                           (.setAll (.getItems src-anim-combo) items)
+                           (when (seq anim-ids)
+                             (.setValue src-anim-combo (first anim-ids))
+                             (.setText target-anim-field (str (first anim-ids) "_retargeted")))))]
+    (when (seq skel-names)
+      (.setValue src-skel-combo (first skel-names))
+      (refresh-anims! (first skel-names)))
+    (.setOnAction src-skel-combo
+                  (ui/event-handler _
+                    (when-let [v (.getValue src-skel-combo)]
+                      (refresh-anims! (str v)))))
+    (.setOnAction src-anim-combo
+                  (ui/event-handler _
+                    (when-let [v (.getValue src-anim-combo)]
+                      (.setText target-anim-field (str v "_retargeted")))))
+    (.setTitle dialog (tr context "retarget-animation"))
+    (.setContent (.getDialogPane dialog)
+                 (column [(row [(label (tr context "retarget-source-skeleton")) src-skel-combo])
+                          (row [(label (tr context "retarget-source-animation")) src-anim-combo])
+                          (row [(label (tr context "retarget-target-animation")) target-anim-field])
+                          (row [(label (tr context "retarget-strip-prefix")) strip-field
+                                (label (tr context "retarget-add-prefix")) add-field])]))
+    (.addAll (.getButtonTypes (.getDialogPane dialog)) ^java.util.Collection [ButtonType/OK ButtonType/CANCEL])
+    (when (= ButtonType/OK (.orElse (.showAndWait dialog) nil))
+      (attempt! context
+                (fn apply-retarget []
+                  (let [src-doc (get by-name (str (.getValue src-skel-combo)))
+                        src-anim (some-> (.getValue src-anim-combo) str)
+                        dst-anim (string/trim (.getText target-anim-field))
+                        res (tools-extra/retarget-animation
+                              src-doc src-anim (document context) dst-anim
+                              {:strip-prefix (string/trim (.getText strip-field))
+                               :add-prefix (string/trim (.getText add-field))
+                               :overwrite true})]
+                    (change! context (fn [_] (:document res)))
+                    (swap! (:state context) assoc :animation dst-anim :time 0.0)
+                    (message! context (str (tr context "retarget-animation") " " dst-anim
+                                           " · mapped: " (count (:mapped-bones res))
+                                           (when (seq (:skipped-bones res))
+                                             (str " · skipped: " (count (:skipped-bones res))))))))))))
+
+(defn- open-pose-library-dialog! [context]
+  (let [^Dialog dialog (Dialog.)
+        ^TextField name-field (doto (TextField. "pose_1") (.setPrefWidth 180.0))
+        ^ListView list-view (doto (ListView.) (.setPrefSize 360.0 180.0))
+        ^Slider blend-slider (doto (Slider. 0.0 1.0 1.0) (.setPrefWidth 180.0))
+        ^Label blend-lbl (label "100%")
+        refresh-poses! (fn []
+                         (let [names (vec (sort (keys (:pose-library (document context)))))
+                               ^java.util.Collection items names]
+                           (.setAll (.getItems list-view) items)))
+        ^Button capture-btn
+        (doto (Button. (tr context "pose-capture"))
+          (.setOnAction (ui/event-handler _
+                          (attempt! context
+                                    (fn do-capture []
+                                      (let [st @(:state context)
+                                            pname (string/trim (.getText name-field))
+                                            doc (document context)
+                                            anim-id (when (= "animate" (:mode st)) (:animation st))
+                                            snapshot (tools-extra/capture-pose doc anim-id (:time st 0.0))]
+                                        (change! context #(tools-extra/save-pose % pname snapshot))
+                                        (refresh-poses!)
+                                        (message! context (str (tr context "pose-capture") ": " pname))))))))
+        ^Button apply-btn
+        (doto (Button. (tr context "pose-apply"))
+          (.setOnAction (ui/event-handler _
+                          (when-let [sel (.getSelectedItem (.getSelectionModel list-view))]
+                            (attempt! context
+                                      (fn do-apply []
+                                        (let [st @(:state context)
+                                              res (tools-extra/apply-pose
+                                                    (document context) (str sel)
+                                                    {:mode (:mode st "setup")
+                                                     :animation-id (:animation st)
+                                                     :time (:time st 0.0)
+                                                     :blend (.getValue blend-slider)})]
+                                          (change! context (fn [_] (:document res)))
+                                          (message! context (str (tr context "pose-apply") ": " sel
+                                                                 " (" (:bones-applied res) " bones)")))))))))
+        ^Button delete-btn
+        (doto (Button. (tr context "delete-key"))
+          (.setOnAction (ui/event-handler _
+                          (when-let [sel (.getSelectedItem (.getSelectionModel list-view))]
+                            (attempt! context
+                                      (fn do-delete []
+                                        (change! context #(tools-extra/delete-pose % (str sel)))
+                                        (refresh-poses!)))))))]
+    (.addListener (.valueProperty blend-slider)
+                  (reify ChangeListener
+                    (changed [_ _ _ v]
+                      (.setText blend-lbl (str (Math/round (* 100.0 (double v))) "%")))))
+    (refresh-poses!)
+    (.setTitle dialog (tr context "pose-library"))
+    (.setContent (.getDialogPane dialog)
+                 (column [(row [name-field capture-btn])
+                          list-view
+                          (row [(label (tr context "pose-blend")) blend-slider blend-lbl])
+                          (row [apply-btn delete-btn])]))
+    (.addAll (.getButtonTypes (.getDialogPane dialog)) ^java.util.Collection [ButtonType/CLOSE])
+    (.showAndWait dialog)))
+
+(defn- set-mode! [context mode]
+  (when (contains? #{"setup" "animate"} mode)
+    (when (= "animate" mode)
+      (change! context ensure-animation))
+    (swap! (:state context)
+           (fn change-mode [s]
+             (cond-> (assoc s :mode mode :playing false :inspector-token nil)
+               (= "animate" mode) (assoc :mesh-mode "modify")
+               (and (= "animate" mode) (= "create" (:tool s))) (assoc :tool "move"))))))
+
+(defn- toggle-mode! [context]
+  (set-mode! context (if (= "animate" (:mode @(:state context))) "setup" "animate")))
+
+(defn- toggle-selected-visibility! [context]
+  (let [{:keys [selected-kind selected]} @(:state context)]
+    (case selected-kind
+      :bone (when selected (toggle-bone-visibility! context selected))
+      :slot (when selected (toggle-slot-visibility! context selected))
+      nil)))
+
+(defn- open-rename-dialog!
+  ([context]
+   (let [st @(:state context)]
+     (open-rename-dialog! context (:selected-kind st) (:selected st))))
+  ([context kind id]
+   (let [doc (document context)
+         [target-kind current-id]
+         (cond
+           (and (= :animation kind) id) [:animation id]
+           (and (= :bone kind) id) [:bone id]
+           (and (= :slot kind) id) [:slot id]
+           (and (= "animate" (:mode @(:state context))) (:animation @(:state context))) [:animation (:animation @(:state context))]
+           :else nil)]
+     (when (and target-kind current-id)
+       (let [^Dialog dialog (Dialog.)
+             ^TextField field (doto (TextField. (str current-id)) (.setPrefWidth 260.0))]
+         (.setTitle dialog (tr context "rename"))
+         (.setContent (.getDialogPane dialog) (column [field]))
+         (.addAll (.getButtonTypes (.getDialogPane dialog)) ^java.util.Collection [ButtonType/OK ButtonType/CANCEL])
+         (ui/run-later (.requestFocus field) (.selectAll field))
+         (when (= ButtonType/OK (.orElse (.showAndWait dialog) nil))
+           (let [next-id (string/trim (.getText field))]
+             (when (and (not (string/blank? next-id)) (not= next-id current-id))
+               (case target-kind
+                 :bone (rename-entity! context :bone current-id next-id data/update-bone)
+                 :slot (rename-entity! context :slot current-id next-id data/update-slot)
+                 :animation (attempt! context
+                                      #(do (change! context (fn [d] (data/update-animation d current-id {:id next-id})))
+                                           (when (= current-id (:animation @(:state context)))
+                                             (swap! (:state context) assoc :animation next-id))))
+                 nil)))))))))
+
+(defn- text-input-target? [target]
+  (loop [node target]
+    (when (instance? Node node)
+      (or (instance? javafx.scene.control.TextInputControl node)
+          (instance? javafx.scene.control.ComboBoxBase node)
+          (instance? javafx.scene.control.Spinner node)
+          (recur (.getParent ^Node node))))))
+
+(defn- install-global-shortcuts! [context]
+  (let [^Node root (:root context)]
+    (.addEventFilter root javafx.scene.input.KeyEvent/KEY_PRESSED
+      (ui/event-handler event
+        (let [^javafx.scene.input.KeyEvent ev event
+              code (.getCode ev)
+              target (.getTarget ev)
+              shortcut (.isShortcutDown ev)
+              ctrl (.isControlDown ev)
+              alt (.isAltDown ev)
+              shift (.isShiftDown ev)]
+          (when-not (text-input-target? target)
+            (cond
+              (and (= KeyCode/TAB code) (or shortcut ctrl) (not alt))
+              (do (toggle-mode! context) (.consume ev))
+
+              (and (= KeyCode/TAB code) (not shortcut) (not ctrl) (not alt) (not shift))
+              (let [st @(:state context)
+                    prev (if (and (= "animate" (:mode st)) (= "create" (:previous-tool st)))
+                           "move"
+                           (or (:previous-tool st) "rotate"))]
+                (select-tool! context prev)
+                (.consume ev))
+
+              (and (= KeyCode/G code) shortcut (not alt) (not shift))
+              (do (swap! (:state context) update :ghosting #(not (boolean %)))
+                  (.consume ev))
+
+              (and (= KeyCode/L code) shortcut shift (not alt))
+              (do (key-properties! context (mapv :property (timeline-tracks context (document context))))
+                  (.consume ev))
+
+              (and alt (not shortcut) (not ctrl) (not shift)
+                   (contains? {KeyCode/DIGIT1 "local" KeyCode/DIGIT2 "parent" KeyCode/DIGIT3 "world"} code))
+              (do (swap! (:state context) assoc :coordinate-space
+                         (get {KeyCode/DIGIT1 "local" KeyCode/DIGIT2 "parent" KeyCode/DIGIT3 "world"} code))
+                  (.consume ev))
+
+              (and (= KeyCode/F2 code) (not shortcut) (not ctrl) (not alt))
+              (do (open-rename-dialog! context) (.consume ev))
+
+              (and (not shortcut) (not ctrl) (not alt) (not shift))
+              (cond
+                (= KeyCode/F code)
+                (do (swap! (:state context) assoc :auto-fit true) (fit! context) (.consume ev))
+
+                (= KeyCode/H code)
+                (do (toggle-selected-visibility! context) (.consume ev))
+
+                (= KeyCode/K code)
+                (do (key-edited! context) (.consume ev))
+
+                (contains? {KeyCode/C "rotate" KeyCode/V "move" KeyCode/X "scale" KeyCode/Z "shear" KeyCode/G "weights" KeyCode/B "pose" KeyCode/N "create"} code)
+                (do (select-tool! context (get {KeyCode/C "rotate" KeyCode/V "move" KeyCode/X "scale" KeyCode/Z "shear" KeyCode/G "weights" KeyCode/B "pose" KeyCode/N "create"} code))
+                    (.consume ev))
+
+                :else nil)
+
+              :else nil)))))))
+
+(defn- open-find-replace-dialog! [context]
+  (let [dialog (Dialog.)
+        find-field (TextField.)
+        replace-field (TextField.)
+        regex-box (CheckBox. (tr context "use-regex"))
+        content (column [(label (tr context "find-pattern")) find-field
+                         (label (tr context "replace-with")) replace-field
+                         regex-box])]
+    (.setTitle dialog (tr context "find-replace"))
+    (.setContent (.getDialogPane dialog) content)
+    (.addAll (.getButtonTypes (.getDialogPane dialog)) ^java.util.Collection [ButtonType/OK ButtonType/CANCEL])
+    (when (= ButtonType/OK (.orElse (.showAndWait dialog) nil))
+      (attempt! context
+                (fn apply-find-replace []
+                  (let [{:keys [document changes]} (tools-extra/find-and-replace
+                                                     (document context)
+                                                     {:pattern (.getText find-field)
+                                                      :replacement (.getText replace-field)
+                                                      :regex (.isSelected regex-box)})]
+                    (when (pos? (count changes))
+                      (commit! context document))
+                    (message! context (str (tr context "find-replace") " " (count changes)))))))))
+
+(defn- open-bone-mask-split-dialog! [context]
+  (let [doc (document context)
+        source-anim (:animation @(:state context))
+        selected-bones (vec (or (coll/not-empty (:selected-bones @(:state context)))
+                                (when-let [b (:id (selected-bone context doc))] [b])
+                                []))]
+    (if (or (nil? source-anim) (coll/empty? selected-bones))
+      (message! context "Select an animation and at least one bone first.")
+      (let [dialog (Dialog.)
+            name-field (TextField. (str source-anim "_masked"))
+            descendants-box (doto (CheckBox. "Include child bones") (.setSelected true))
+            invert-box (CheckBox. "Invert mask")
+            content (column [(label (str source-anim " · " (coll/join-to-string ", " selected-bones)))
+                             name-field descendants-box invert-box])]
+        (.setTitle dialog (tr context "bone-mask-split"))
+        (.setContent (.getDialogPane dialog) content)
+        (.addAll (.getButtonTypes (.getDialogPane dialog)) ^java.util.Collection [ButtonType/OK ButtonType/CANCEL])
+        (when (= ButtonType/OK (.orElse (.showAndWait dialog) nil))
+          (change! context
+                   (fn split-anim [d]
+                     (tools-extra/split-animation-by-bone-mask
+                       d
+                       {:source-animation source-anim
+                        :target-name (.getText name-field)
+                        :bone-ids selected-bones
+                        :include-descendants (.isSelected descendants-box)
+                        :invert (.isSelected invert-box)}))))))))
 
 (defn- draw-order-row [context id]
   (let [order (mapv :id (:slots (sampled-slots context (document context))))
@@ -5398,6 +6498,7 @@
           (add-item! "add-path" :path-add setup #(do (set-selection! context :bone (:id item)) (add-path! context)))
           (add-item! "add-physics" :physics setup #(do (set-selection! context :bone (:id item)) (add-physics! context)))
           (add-item! "tree-toggle-visibility" :use-attachment true #(toggle-bone-visibility! context (:id item)))
+          (add-item! "rename" :bone setup #(open-rename-dialog! context :bone (:id item)))
           (add-item! "delete" :delete setup #(do (set-selection! context :bone (:id item)) (delete-selection! context))))
 
       :slot
@@ -5405,6 +6506,7 @@
           (add-item! "weights" :weights true #(do (set-selection! context :slot (:id item))
                                                   (select-tool! context "weights")
                                                   (swap! (:state context) assoc :rigging-panel :weights :inspector-token nil)))
+          (add-item! "rename" :slot setup #(open-rename-dialog! context :slot (:id item)))
           (add-item! "delete" :delete setup #(do (set-selection! context :slot (:id item)) (delete-selection! context))))
 
       :attachment
@@ -5423,11 +6525,16 @@
                                          (let [id (unique-id (:animations d) "animation")]
                                            (swap! (:state context) assoc :animation id :time 0.0)
                                            (data/add-animation d {:id id :duration 1.0 :tracks []})))))
+          (add-item! "rename" :animation true #(open-rename-dialog! context :animation (:id item)))
           (add-item! "copy-animation" :copy true
                      #(change! context (fn [d]
                                          (let [id (unique-id (:animations d) "copy")]
                                            (swap! (:state context) assoc :animation id)
                                            (data/copy-animation d (:id item) id)))))
+          (add-item! "retarget-animation" :animation true #(open-retarget-dialog! context))
+          (add-item! "pose-library" :animation true #(open-pose-library-dialog! context))
+          (add-item! "bone-mask-split" :animation true #(do (swap! (:state context) assoc :animation (:id item))
+                                                            (open-bone-mask-split-dialog! context)))
           (add-item! "remove-animation" :delete (> (count (:animations (document context))) 1)
                      #(change! context (fn [d] (data/remove-animation d (:id item))))))
 
@@ -5524,7 +6631,8 @@
                                                                  (let [active (= (:animation state) id)]
                                                                    {:active active :dimmed (not active)
                                                                     :node (tree-dot-button active "#95d17d" (tr context "animations")
-                                                                                           #(swap! (:state context) assoc :animation id :time 0.0 :preview-time 0.0 :mix-transition nil :mixer-enabled false :mixer-state nil :mixer-sample nil :playing false :selected-key nil :selected-keys #{}))})
+                                                                                           #(do (swap! (:state context) assoc :animation id :time 0.0 :preview-time 0.0 :mix-transition nil :mixer-enabled false :mixer-state nil :mixer-sample nil :playing false :selected-key nil :selected-keys #{})
+                                                                                                (set-mode! context "animate")))})
                                                                  nil)
                                                                icon (properties/icon (tree-icon-kind item (if active-dot (:active active-dot) true)))]
                                                            (when (contains? #{:group :root} kind)
@@ -5552,6 +6660,7 @@
                                                (swap! (:state context) assoc :rigging-panel :skins :inspector-token nil)
                                                (.consume event))
                                      :animation (do (swap! (:state context) assoc :animation (:id item) :time 0.0 :preview-time 0.0 :playing false)
+                                                    (set-mode! context "animate")
                                                     (.consume event))
                                      nil)))))
                            cell))))
@@ -5740,8 +6849,8 @@
         renderer (render/make-renderer)
         canvas (identify! (Canvas. 600.0 400.0) "canvas")
         viewport (identify! (StackPane.) "viewport")
-        tree (identify! (TreeView.) "tree")
-        inspector (doto (identify! (VBox. 6.0) "inspector") (.setPadding (Insets. 8.0)))
+        tree (doto (identify! (TreeView.) "tree") (.setMinWidth 0.0))
+        inspector (doto (identify! (VBox. 6.0) "inspector") (.setPadding (Insets. 8.0)) (.setMinWidth 0.0))
         status (identify! (Label.) "status")
         event-log (identify! (ListView.) "event-log")
         timeline (identify! (Canvas. 600.0 143.0) "timeline")
@@ -5750,7 +6859,7 @@
         context-base {:resource-node resource-node :project project :workspace workspace :localization localization :state state
                       :project-root (workspace/project-directory workspace) :root root :canvas canvas :background background :renderer renderer :viewport viewport
                       :tree tree :inspector inspector :status status :event-log event-log :timeline timeline :timeline-pane timeline-pane
-                      :time-label time-label :selection-outlines (atom {}) :images (atom {}) :preview-cache (atom {}) :pose-cache (atom nil) :mix-cache (atom nil) :ghost-cache (atom nil) :workspace-cache (atom nil)
+                      :time-label time-label :selection-outlines (atom {}) :images (atom {}) :preview-cache (atom {}) :pose-cache (atom nil) :mix-cache (atom nil) :ghost-cache (atom nil) :workspace-cache (atom nil) :waveform-cache (atom nil)
                       :audio (audio/make-player (workspace/project-directory workspace) (fn report-audio-error [text] (.setText ^Label status text)))}
         context-ref (atom context-base)
         context #(deref context-ref)
@@ -5797,6 +6906,28 @@
                                             (.setOnAction (ui/event-handler event
                                                             (swap! state assoc (keyword id) (.isSelected ^CheckBox (.getSource event)))))))
                                         ["mixer-reverse" "mixer-hold" "mixer-shortest"]))
+                             (let [^TextField mask-field (doto (identify! (TextField. (str (or (:mixer-bone-mask @state) ""))) "mixer-bone-mask")
+                                                           (.setPromptText (tr context-base "mixer-bone-mask-hint"))
+                                                           (.setOnAction (ui/event-handler event
+                                                                           (swap! state assoc :mixer-bone-mask (.getText ^TextField (.getSource event))))))]
+                               (.addListener (.textProperty mask-field)
+                                             (reify ChangeListener (changed [_ _ _ v] (swap! state assoc :mixer-bone-mask (str v)))))
+                               (column [(row [(label (tr context-base "mixer-bone-mask"))
+                                              mask-field
+                                              (button context-base "mixer-bone-mask-selected" "mixer-bone-mask-selected"
+                                                      (fn fill-selected-mask []
+                                                        (let [ctx (context)
+                                                              doc (document ctx)
+                                                              bones (vec (or (coll/not-empty (:selected-bones @state))
+                                                                             (when-let [b (:id (selected-bone ctx doc))] [b])
+                                                                             []))
+                                                              text (coll/join-to-string ", " bones)]
+                                                          (.setText mask-field text)
+                                                          (swap! state assoc :mixer-bone-mask text))))])
+                                        (doto (identify! (CheckBox. (tr context-base "mixer-include-descendants")) "mixer-include-descendants")
+                                          (.setSelected (boolean (:mixer-include-descendants @state true)))
+                                          (.setOnAction (ui/event-handler event
+                                                          (swap! state assoc :mixer-include-descendants (.isSelected ^CheckBox (.getSource event))))))]))
                              (button context-base "mixer-fade" "mixer-fade" #(mixer-command! (context) :fade))
                              (row [(button context-base "mixer-set" "mixer-set" #(mixer-command! (context) :set))
                                    (button context-base "mixer-queue" "mixer-queue" #(mixer-command! (context) :queue))
@@ -5832,15 +6963,36 @@
                              import-path
                              (button context-base "import" "import"
                                      #(when-let [file (if (string/blank? (.getText import-path))
-                                                        (dialogs/make-file-dialog (tr (context) "import") [["Spine project / JSON" "*.spine" "*.json" "*.spinejson"]]
+                                                        (dialogs/make-file-dialog (tr (context) "import")
+                                                                                  [["Spine / DragonBones / PSD" "*.spine" "*.json" "*.spinejson" "*.skel" "*.dbbin" "*.dbproj" "*.psd" "*.psb"]
+                                                                                   ["Spine project / JSON / Binary" "*.spine" "*.json" "*.spinejson" "*.skel"]
+                                                                                   ["DragonBones Project / JSON / Binary" "*.dbproj" "*.json" "*.dbbin"]
+                                                                                   ["Photoshop PSD / PSB" "*.psd" "*.psb"]]
                                                                                   (io/file (:project-root (context)) "skeleton.json") (.getWindow (.getScene root)))
                                                         (io/file (.getText import-path)))]
                                         (import-file! (context) file)))
                              export-path
+                             (row [(label (tr context-base "export-format"))
+                                   (choice "export-format" ["json" "skel"] (or (:export-format @state) "json")
+                                           #(swap! state assoc :export-format %))])
+                             (doto (identify! (CheckBox. (tr context-base "export-two-color-material")) "export-two-color-material")
+                               (.setSelected (boolean (:export-two-color-material @state)))
+                               (.setOnAction (ui/event-handler event (swap! state assoc :export-two-color-material (.isSelected ^CheckBox (.getSource event))))))
+                             (doto (identify! (CheckBox. (tr context-base "export-runtime-helper")) "export-runtime-helper")
+                               (.setSelected (boolean (:export-runtime-helper @state)))
+                               (.setOnAction (ui/event-handler event (swap! state assoc :export-runtime-helper (.isSelected ^CheckBox (.getSource event))))))
+                             (doto (identify! (CheckBox. (tr context-base "export-native-extension")) "export-native-extension")
+                               (.setSelected (boolean (:export-native-extension @state)))
+                               (.setOnAction (ui/event-handler event (swap! state assoc :export-native-extension (.isSelected ^CheckBox (.getSource event))))))
+                             (doto (identify! (CheckBox. (tr context-base "export-create-go-bones")) "export-create-go-bones")
+                               (.setSelected (not (false? (:export-create-go-bones @state))))
+                               (.setOnAction (ui/event-handler event (swap! state assoc :export-create-go-bones (.isSelected ^CheckBox (.getSource event))))))
                              export-status
                              (button context-base "save-spine" "save-spine" #(save-native-project! (context) (.getText export-path)))
                              (button context-base "export" "export"
-                                     #(export-game-resources! (context) (.getText export-path)))])
+                                     #(export-game-resources! (context) (.getText export-path)))
+                             (button context-base "export-batch-workspace" "export-batch-workspace"
+                                     #(export-workspace-batch-ui! (context) (.getText export-path)))])
         texture-tools (texture-view/make-controls
                         {:document (fn texture-document [] (document (context)))
                          :inventory (fn texture-inventory [] (animation-io/texture-inventory (document (context)) (:project-root (context))))
@@ -5869,19 +7021,18 @@
                                                     (let [name (unique-id (mapv #(assoc % :id (:name %)) (events/definitions doc)) "event")]
                                                       (set-selection! (context) :event name)
                                                       (events/add-definition doc {:name name :int 0 :float 0.0 :string ""}))))))])
-        search (doto (identify! (TextField.) "tree-search") (.setPromptText (tr context-base "search-hierarchy")))
+        search (doto (identify! (TextField.) "tree-search") (.setMinWidth 0.0) (.setPromptText (tr context-base "search-hierarchy")))
         hierarchy (build-hierarchy-pane context context-base state tree search)
         left ^VBox (:pane hierarchy)
         right (doto (identify! (ScrollPane. inspector) "inspector-scroll") (.setFitToWidth true)
                     (.setHbarPolicy ScrollPane$ScrollBarPolicy/NEVER) (.setMinWidth 0.0))
         side (doto (VBox. 2.0) (.setMinHeight 0.0))
-        center (doto (SplitPane.) (.setOrientation Orientation/HORIZONTAL))
         current-frame (number-field "current-frame" 0.0
                                     (fn set-current-frame [frame]
                                       (let [time (/ (max 0.0 frame) (:fps @state))]
                                         (swap! state assoc :time time :preview-time time :playing false))))
         playback (tool-strip [play-button (button context-base "rewind" "rewind" #(swap! state assoc :time 0.0 :preview-time 0.0 :mix-transition nil :playing false))
-                              animation-choice (label (tr context-base "current-frame")) current-frame time-label
+                              (label (tr context-base "current-frame")) current-frame time-label
                               (button context-base "copy-keys" "copy-keys" #(copy-keys! (context)))
                               (button context-base "paste-keys" "paste-keys" #(paste-keys! (context)))
                               (button context-base "delete-key" "delete-key" #(delete-key! (context)))])
@@ -5906,6 +7057,18 @@
                                 (doto (identify! (CheckBox. (tr context-base "loop")) "loop")
                                   (.setSelected true)
                                   (.setOnAction (ui/event-handler event (swap! state assoc :loop (.isSelected ^CheckBox (.getSource event))))))
+                                (doto (identify! (CheckBox. (tr context-base "work-area-loop")) "work-area-loop")
+                                  (.setSelected (boolean (:loop-range-enabled @state)))
+                                  (.setOnAction (ui/event-handler event
+                                                  (let [on? (.isSelected ^CheckBox (.getSource event))
+                                                        dur (double (or (:duration (animation (context) (document (context)))) 1.0))]
+                                                    (swap! state assoc :loop-range-enabled on?
+                                                           :loop-start (double (or (:loop-start @state) 0.0))
+                                                           :loop-end (double (or (:loop-end @state) dur)))))))
+                                (label (tr context-base "work-area-in"))
+                                (number-field "work-area-in" 0.0 #(swap! state assoc :loop-start (max 0.0 %)))
+                                (label (tr context-base "work-area-out"))
+                                (number-field "work-area-out" 1.0 #(swap! state assoc :loop-end (max 0.001 %)))
                                 (label "FPS") (number-field "fps" 60.0 #(swap! state assoc :fps (max 1.0 (min 240.0 %))))
                                 (button context-base "warnings" "warnings"
                                         #(message! (context) (coll/join-to-string " · " (into (vec (:warnings (document (context)))) (:preview-warnings @state)))))])
@@ -5919,15 +7082,17 @@
                                              #(swap! state assoc :event-log []))])
                                (doto (label (tr context-base "event-log-notice")) (.setWrapText true))
                                event-log])
-        timeline-tabs (doto (identify! (TabPane. (into-array Tab [(doto (Tab. (tr context-base "curves") (:node curve))
-                                                                    (.setGraphic (doto (javafx.scene.shape.SVGPath.)
-                                                                                   (.setContent "M1 12 L5 7 L9 9 L14 2 M1 3 L5 3 M9 13 L14 13")
-                                                                                   (.setFill Color/TRANSPARENT) (.setStroke (Color/web "#8fce50")) (.setStrokeWidth 1.5))))
-                                                                  (doto (Tab. (tr context-base "timeline") timeline-scroll)
+        timeline-tabs (doto (identify! (TabPane. (into-array Tab [(doto (Tab. (tr context-base "timeline") timeline-scroll)
                                                                     (.setGraphic (doto (javafx.scene.shape.SVGPath.)
                                                                                    (.setContent "M2 2 L2 14 M7 2 L7 14 M12 2 L12 14 M0 5 L14 5 M0 10 L14 10")
                                                                                    (.setFill Color/TRANSPARENT) (.setStroke (Color/web "#b4b4b4")) (.setStrokeWidth 1.0))))
+                                                                  (doto (Tab. (tr context-base "curves") (:node curve))
+                                                                    (.setGraphic (doto (javafx.scene.shape.SVGPath.)
+                                                                                   (.setContent "M1 12 L5 7 L9 9 L14 2 M1 3 L5 3 M9 13 L14 13")
+                                                                                   (.setFill Color/TRANSPARENT) (.setStroke (Color/web "#8fce50")) (.setStrokeWidth 1.5))))
+                                                                  (Tab. (tr context-base "mixer-tab"))
                                                                   (Tab. (tr context-base "event-log") event-content)])) "timeline-tabs")
+                        (.setMinWidth 0.0)
                         (.setTabClosingPolicy TabPane$TabClosingPolicy/UNAVAILABLE))
         batch-tools
         (tool-strip
@@ -5975,16 +7140,28 @@
                                    (when (and name (not (:refreshing @state)) (not= name (:name (document (context)))))
                                      (switch-workspace! (context) #(project/select % name)))))
         workspace-name (text-field "skeleton-name" (:name doc) (fn rename-skeleton [name] (switch-workspace! (context) #(project/rename-active % name))))
-        workspace-tools (column [(label (tr context-base "skeletons")) workspace-choice workspace-name
+        workspace-tools (column [(label (tr context-base "skeletons")) workspace-name
                                  (row [(button context-base "add-skeleton" "add-skeleton"
                                                #(switch-workspace! (context) (fn [d] (project/add d (unique-id (mapv (fn [s] {:id (:name s)}) (project/documents d)) "skeleton")))))
                                        (button context-base "remove-skeleton" "remove-skeleton" #(switch-workspace! (context) project/remove-active))])])
-        export-format (choice "preview-format" ["png" "gif" "avi" "sheet" "atlas"] "png" (fn ignore-format [_]))
+        export-format (choice "preview-format" ["png" "gif" "avi" "mp4" "webm" "sheet" "atlas"] "png" (fn ignore-format [_]))
         preview-path (identify! (TextField. "skeleton_preview") "preview-path")
         preview-width (number-field "preview-width" 512.0 #(swap! state assoc :export-width (long (max 1 (min 4096 %)))))
         preview-height (number-field "preview-height" 512.0 #(swap! state assoc :export-height (long (max 1 (min 4096 %)))))
         preview-tools (column [(label (tr context-base "export-preview")) preview-path export-format
                                (row [(label (tr context-base "width")) preview-width (label (tr context-base "height")) preview-height])
+                               (row [(doto (identify! (CheckBox. (tr context-base "atlas-trim")) "atlas-trim")
+                                       (.setSelected (boolean (:atlas-trim @state)))
+                                       (.setOnAction (ui/event-handler event (swap! state assoc :atlas-trim (.isSelected ^CheckBox (.getSource event))))))
+                                     (doto (identify! (CheckBox. (tr context-base "atlas-rotate")) "atlas-rotate")
+                                       (.setSelected (boolean (:atlas-rotate @state)))
+                                       (.setOnAction (ui/event-handler event (swap! state assoc :atlas-rotate (.isSelected ^CheckBox (.getSource event))))))])
+                               (row [(doto (identify! (CheckBox. (tr context-base "atlas-pma")) "atlas-pma")
+                                       (.setSelected (boolean (:atlas-pma @state)))
+                                       (.setOnAction (ui/event-handler event (swap! state assoc :atlas-pma (.isSelected ^CheckBox (.getSource event))))))
+                                     (doto (identify! (CheckBox. (tr context-base "atlas-pot")) "atlas-pot")
+                                       (.setSelected (boolean (:atlas-pot @state)))
+                                       (.setOnAction (ui/event-handler event (swap! state assoc :atlas-pot (.isSelected ^CheckBox (.getSource event))))))])
                                (button context-base "export-preview" "export-preview"
                                        #(export-preview! (context) (.getText preview-path) (.getValue export-format) (:export-width @state 512) (:export-height @state 512)))])
         view-menu (doto (identify! (MenuButton. (tr context-base "view-settings")) "view-settings") (.setFocusTraversable false))
@@ -5992,9 +7169,39 @@
         view-tools (column [(doto (identify! (CheckBox. (tr context-base "workspace-peers")) "workspace-peers")
                               (.setSelected (boolean (:show-workspace-peers @state)))
                               (.setOnAction (ui/event-handler event (swap! state assoc :show-workspace-peers (.isSelected ^CheckBox (.getSource event))))))
+                            (doto (identify! (CheckBox. (tr context-base "peer-sync")) "peer-sync")
+                              (.setSelected (boolean (:sync-peer-animations @state)))
+                              (.setOnAction (ui/event-handler event (swap! state assoc :sync-peer-animations (.isSelected ^CheckBox (.getSource event))))))
+                            (row [(label (tr context-base "peer-animation"))
+                                  (let [^TextField peer-field (doto (identify! (TextField. (str (or (:peer-animation-override @state) ""))) "peer-animation")
+                                                                (.setPromptText (tr context-base "mixer-end-auto")))]
+                                    (.addListener (.textProperty peer-field)
+                                                  (reify ChangeListener (changed [_ _ _ v] (swap! state assoc :peer-animation-override (str v)))))
+                                    peer-field)])
+                            (row [(label (tr context-base "pinned-skins"))
+                                  (let [^TextField pin-field (doto (identify! (TextField. (str (or (:pinned-skins @state) ""))) "pinned-skins")
+                                                               (.setPromptText (tr context-base "pinned-skins-hint")))]
+                                    (.addListener (.textProperty pin-field)
+                                                  (reify ChangeListener (changed [_ _ _ v] (swap! state assoc :pinned-skins (str v)))))
+                                    pin-field)])
+                            (button context-base "live-preview-window" "live-preview-window" #(open-live-preview-window! (context)))
                             (doto (identify! (CheckBox. (tr context-base "ghosting")) "ghosting")
                               (.setSelected (boolean (:ghosting @state)))
                               (.setOnAction (ui/event-handler event (swap! state assoc :ghosting (.isSelected ^CheckBox (.getSource event))))))
+                            (row [(label (tr context-base "ghost-before"))
+                                  (number-field "ghost-before" (double (:ghost-before @state 1)) #(swap! state assoc :ghost-before (long (max 0 (min 10 %)))))
+                                  (label (tr context-base "ghost-after"))
+                                  (number-field "ghost-after" (double (:ghost-after @state 1)) #(swap! state assoc :ghost-after (long (max 0 (min 10 %)))))])
+                            (row [(label (tr context-base "ghost-step"))
+                                  (number-field "ghost-step" (double (:ghost-step @state 3.0)) #(swap! state assoc :ghost-step (max 1.0 (min 30.0 %))))
+                                  (label (tr context-base "opacity"))
+                                  (number-field "ghost-opacity" (double (:ghost-opacity @state 0.22)) #(swap! state assoc :ghost-opacity (max 0.02 (min 0.85 %))))])
+                            (doto (identify! (CheckBox. (tr context-base "ghost-while-playing")) "ghost-while-playing")
+                              (.setSelected (boolean (:ghost-while-playing @state)))
+                              (.setOnAction (ui/event-handler event (swap! state assoc :ghost-while-playing (.isSelected ^CheckBox (.getSource event))))))
+                            (doto (identify! (CheckBox. (tr context-base "ghost-selected-only")) "ghost-selected-only")
+                              (.setSelected (boolean (:ghost-selected-only @state)))
+                              (.setOnAction (ui/event-handler event (swap! state assoc :ghost-selected-only (.isSelected ^CheckBox (.getSource event))))))
                             (doto (identify! (CheckBox. (tr context-base "mute-audio")) "mute-audio")
                               (.setOnAction (ui/event-handler event ((:mute! (:audio (context))) (.isSelected ^CheckBox (.getSource event))))))
                             (label (tr context-base "reference-image")) reference-path
@@ -6010,7 +7217,7 @@
                             (row [(label (tr context-base "opacity"))
                                   (number-field "reference-opacity" (:reference-opacity @state 0.35) #(swap! state assoc :reference-opacity (max 0.0 (min 1.0 %))))])
                             (button context-base "save-view" "save-view"
-                                    #(change! (context) (fn [d] (assoc d :editor-view (select-keys @state [:zoom :pan-x :pan-y :reference-image :reference-opacity :ghosting :show-workspace-peers :show-bones :show-images :show-names])))))])
+                                    #(change! (context) (fn [d] (assoc d :editor-view (select-keys @state [:zoom :pan-x :pan-y :reference-image :reference-opacity :ghosting :ghost-before :ghost-after :ghost-step :ghost-opacity :ghost-while-playing :ghost-selected-only :show-workspace-peers :sync-peer-animations :export-create-go-bones :atlas-trim :atlas-rotate :atlas-pma :atlas-pot :show-bones :show-images :show-names])))))])
         hierarchy-menu (doto (identify! (MenuButton. (tr context-base "new-menu")) "new-menu")
                          (.setFocusTraversable false))
         clip-menu (doto (identify! (MenuButton. (tr context-base "animation-settings")) "animation-settings")
@@ -6092,14 +7299,78 @@
         palette (doto (HBox. 4.0) (.setAlignment Pos/BOTTOM_CENTER))
         _ (.addAll (.getChildren palette) ^java.util.Collection
                    [(column [(nth tools 7) (nth tools 5) (nth tools 8)])
+                    (column [(nth tools 4) (nth tools 6)])
                     transform-tools (column space-buttons) (column (conj compensation auto-key))])
         overlay (doto (identify! (column [breadcrumb palette]) "tool-palette")
                   (.setAlignment Pos/CENTER)
                   (.setMaxHeight javafx.scene.layout.Region/USE_PREF_SIZE))
-        mode-overlay (doto (identify! (row [mode-choice (button context-base "fit" "fit" #(do (swap! state assoc :auto-fit true) (fit! (context))))]) "mode-overlay")
-                       (.setMaxSize javafx.scene.layout.Region/USE_PREF_SIZE javafx.scene.layout.Region/USE_PREF_SIZE))
-        bottom (doto (identify! (column [timeline-tabs]) "animation-dock") (.setSpacing 0.0))
-        layout-split (doto (identify! (SplitPane.) "layout-split") (.setOrientation Orientation/VERTICAL) (.setMinSize 0.0 0.0))
+        mode-toggle (doto (identify! (Button. (tr context-base "mode-setup")) "mode-toggle")
+                      (.setFocusTraversable false)
+                      (.setTooltip (Tooltip. (tr context-base "mode-toggle-tip")))
+                      (.setOnAction (ui/event-handler _ (toggle-mode! (context)))))
+        ghost-top-btn (doto (identify! (ToggleButton. (tr context-base "ghosting")) "top-ghost")
+                        (.setFocusTraversable false)
+                        (.setSelected (boolean (:ghosting @state)))
+                        (.setTooltip (Tooltip. (str (tr context-base "ghosting") " · Ctrl+G")))
+                        (ui/add-style! "skeletal-top-toggle")
+                        (.setOnAction (ui/event-handler event
+                                        (swap! state assoc :ghosting (.isSelected ^ToggleButton (.getSource event))))))
+        import-top-btn (doto (identify! (Button. (tr context-base "top-import")) "top-import")
+                         (.setFocusTraversable false)
+                         (ui/add-style! "skeletal-top-btn")
+                         (.setOnAction (ui/event-handler _
+                                         (when-let [file (dialogs/make-file-dialog
+                                                           (tr (context) "import")
+                                                           [["Spine / DragonBones / PSD" "*.spine" "*.json" "*.spinejson" "*.skel" "*.dbbin" "*.dbproj" "*.psd" "*.psb"]
+                                                            ["Spine project / JSON / Binary" "*.spine" "*.json" "*.spinejson" "*.skel"]
+                                                            ["DragonBones Project / JSON / Binary" "*.dbproj" "*.json" "*.dbbin"]
+                                                            ["Photoshop PSD / PSB" "*.psd" "*.psb"]]
+                                                           (io/file (:project-root (context)) "skeleton.json")
+                                                           (.getWindow (.getScene root)))]
+                                           (import-file! (context) file)))))
+        live-preview-top-btn (doto (identify! (Button. (tr context-base "live-preview-window")) "top-live-preview")
+                               (.setFocusTraversable false)
+                               (ui/add-style! "skeletal-top-btn")
+                               (.setOnAction (ui/event-handler _ (open-live-preview-window! (context)))))
+        fit-top-btn (doto (identify! (Button. (tr context-base "fit")) "top-fit")
+                      (.setFocusTraversable false)
+                      (.setTooltip (Tooltip. (str (tr context-base "fit") " · F")))
+                      (ui/add-style! "skeletal-top-btn")
+                      (.setOnAction (ui/event-handler _ (do (swap! state assoc :auto-fit true) (fit! (context))))))
+        bottom (doto (identify! (column [timeline-tabs]) "animation-dock") (.setSpacing 0.0) (.setMinWidth 0.0))
+        viewport-host (responsive-tool-host viewport overlay palette)
+        right-split (doto (adaptive-split-pane
+                            Orientation/VERTICAL
+                            (fn fit-right-panes [^SplitPane split]
+                              (let [height (.getHeight split)]
+                                (when (pos? height)
+                                  (let [scale (min 1.0 (/ (max 0.0 (- height 12.0)) 300.0))]
+                                    (set-min-height! left (* 120.0 scale))
+                                    (set-min-height! details-pane (* 140.0 scale)))))))
+                      (identify! "right-split"))
+        center (adaptive-split-pane
+                 Orientation/HORIZONTAL
+                 (fn fit-center-panes [^SplitPane split]
+                   (let [width (.getWidth split)
+                         height (.getHeight split)]
+                     (when (pos? width)
+                       (let [scale (min 1.0 (/ (max 0.0 (- width 12.0)) 460.0))]
+                         (set-min-width! viewport-host (* 160.0 scale))
+                         (set-min-width! right-split (* 240.0 scale))))
+                     (when (pos? height)
+                       (set-min-height! viewport-host (min 100.0 height))))))
+        layout-split (doto (adaptive-split-pane
+                             Orientation/VERTICAL
+                             (fn fit-layout-panes [^SplitPane split]
+                               (let [height (.getHeight split)]
+                                 (when (pos? height)
+                                   (if-not (= 2 (.size (.getItems split)))
+                                     (set-min-height! center (min 200.0 height))
+                                     (let [scale (min 1.0 (/ (max 0.0 (- height 12.0)) 380.0))]
+                                       (set-min-height! center (* 200.0 scale))
+                                       (set-min-height! bottom (* 180.0 scale))
+                                       (set-min-height! timeline-tabs (* 140.0 scale))))))))
+                       (identify! "layout-split"))
         view-node (first (g/tx-nodes-added (g/transact {:undoable false} (g/make-node SkeletalAnimationView))))]
     (add-watch state ::cursor
                (fn [_ state before after]
@@ -6131,32 +7402,78 @@
                           [["previous-key" :previous-key] ["previous-frame" :previous-frame]
                            ["next-frame" :next-frame] ["next-key" :next-key]])]
       (.addAll (.getItems ^ToolBar playback) 2 ^java.util.Collection transport))
-    ;; Keep file and authoring commands in named popovers, not a permanent input bar.
+    ;; Spine-style compact top bar: direct Mode, Skeleton, Animation, Skin, Import, Project, Tools, Ghost, Preview, View, Texture, Fit.
     (let [file-controls (vec (.getItems ^ToolBar toolbar))]
       (.clear (.getItems ^ToolBar toolbar))
-      (.add (.getItems file-menu) (settings-menu-item (column (into (subvec file-controls 5) [workspace-tools preview-tools])) 400.0))
-      (.addAll (.getItems ^ToolBar toolbar) ^java.util.Collection
-               [file-menu hierarchy-menu clip-menu view-menu texture-menu]))
-    (ui/add-style! toolbar "skeletal-command-bar")
-    (doseq [[^MenuButton menu icon] [[file-menu :root] [hierarchy-menu :create] [clip-menu :animation] [view-menu :view] [texture-menu :texture]]]
-      (let [title (.getText menu)]
-        (.setTooltip menu (Tooltip. title))
-        (.setAccessibleText menu title)
-        (.setText menu "")
-        (.setGraphic menu (authoring-icon icon))
-        (ui/add-style! menu "skeletal-command-menu")
-        (.setOnShowing menu
-                       (ui/event-handler _
-                         (when (identical? menu texture-menu) ((:refresh! texture-tools)))
-                         (doseq [^CustomMenuItem item (.getItems menu)
-                                 :let [scroll ^ScrollPane (.getContent item)]]
-                           (.setPrefViewportHeight scroll (min 420.0 (max 180.0 (- (.getHeight (.getScene root)) 110.0)))))))))
+      (.add (.getItems file-menu) (settings-menu-item (column (into (subvec file-controls 5) [workspace-tools preview-tools])) 400.0)))
+    (doseq [[^MenuButton menu title] [[file-menu (tr context-base "project-menu")]
+                                      [hierarchy-menu (tr context-base "top-tools")]
+                                      [view-menu (tr context-base "view-settings")]
+                                      [texture-menu (tr context-base "texture-output")]]]
+      (.setText menu title)
+      (.setTooltip menu (Tooltip. title))
+      (.setAccessibleText menu title)
+      (ui/add-style! menu "skeletal-top-menu")
+      (.setOnShowing menu
+                     (ui/event-handler _
+                       (when (identical? menu texture-menu) ((:refresh! texture-tools)))
+                       (doseq [^MenuItem item (.getItems menu)
+                               :when (instance? CustomMenuItem item)
+                               :let [content (.getContent ^CustomMenuItem item)]
+                               :when (instance? ScrollPane content)]
+                         (.setPrefViewportHeight ^ScrollPane content (min 420.0 (max 180.0 (- (.getHeight (.getScene root)) 110.0))))))))
     (.add (.getItems view-menu) (settings-menu-item view-tools 400.0))
     (ui/user-data! root ::setup-controls (into [hierarchy-tools constraint-tools] (:setup-controls hierarchy)))
-    (.add (.getItems hierarchy-menu) (settings-menu-item (column [(row [(nth tools 4) (nth tools 6)]) hierarchy-tools constraint-tools]) 440.0))
-    (.add (.getItems clip-menu) (settings-menu-item (column [clip-tools (row [key-edited (button context-base "key-shown" "key-shown"
-                                                                                                 #(key-properties! (context) (mapv :property (timeline-tracks (context) (document (context))))))])
-                                                             repeat-tools mix-tools mixer-tools]) 700.0))
+    (let [add-tool-item! (fn [title-key action]
+                           (.add (.getItems hierarchy-menu)
+                                 (doto (MenuItem. (tr context-base title-key))
+                                   (.setOnAction (ui/event-handler _ (action))))))]
+      (add-tool-item! "find-replace" #(open-find-replace-dialog! (context)))
+      (add-tool-item! "rig-health-check" #(open-rig-health-dialog! (context)))
+      (add-tool-item! "nested-attachments" #(open-nested-attachments-dialog! (context)))
+      (.add (.getItems hierarchy-menu) (SeparatorMenuItem.))
+      (add-tool-item! "retarget-animation" #(open-retarget-dialog! (context)))
+      (add-tool-item! "pose-library" #(open-pose-library-dialog! (context)))
+      (add-tool-item! "bone-mask-split" #(open-bone-mask-split-dialog! (context)))
+      (.add (.getItems hierarchy-menu) (SeparatorMenuItem.))
+      (add-tool-item! "clean-up-keys"
+                      #(let [removed (atom 0)]
+                         (change! (context)
+                                  (fn [d]
+                                    (let [res (timeline/clean-up-keys d (:animation @state))]
+                                      (reset! removed (:removed-count res))
+                                      (:document res))))
+                         (message! (context) (str (tr (context) "clean-up-keys") ": -" @removed))))
+      (add-tool-item! "bake-to-keys"
+                      #(let [info (atom nil)]
+                         (change! (context)
+                                  (fn [d]
+                                    (let [res (timeline/bake-animation-to-keys d (:animation @state) 30.0)]
+                                      (reset! info res)
+                                      (:document res))))
+                         (when-let [{:keys [frames bones-baked]} @info]
+                           (message! (context) (str (tr (context) "bake-to-keys") ": " frames "f · " bones-baked " bones"))))))
+    (.setTooltip workspace-choice (Tooltip. (tr context-base "skeletons")))
+    (.setTooltip animation-choice (Tooltip. (tr context-base "animations")))
+    (.setTooltip skin-choice (Tooltip. (tr context-base "skins")))
+    (.setPrefWidth workspace-choice 105.0) (.setMinWidth workspace-choice 70.0)
+    (.setPrefWidth animation-choice 120.0) (.setMinWidth animation-choice 80.0)
+    (.setPrefWidth skin-choice 105.0) (.setMinWidth skin-choice 70.0)
+    (let [top-spacer (doto (Region.) (HBox/setHgrow Priority/ALWAYS))
+          top-bar (doto (identify! (HBox. 5.0) "top-bar")
+                    (.setAlignment Pos/CENTER_LEFT))]
+      (.addAll (.getChildren top-bar) ^java.util.Collection
+               [mode-toggle
+                (Separator. Orientation/VERTICAL)
+                workspace-choice animation-choice skin-choice
+                (Separator. Orientation/VERTICAL)
+                import-top-btn file-menu hierarchy-menu
+                (Separator. Orientation/VERTICAL)
+                ghost-top-btn live-preview-top-btn view-menu texture-menu
+                top-spacer fit-top-btn])
+      (.setTop root top-bar)
+      (when-let [css (io/resource "skeletal-animation-inspector.css")]
+        (.add (.getStylesheets root) (str css))))
     ;; Put tool controls over the bottom of the canvas, matching the reference workspace.
     (.addAll (.getChildren palette) ^java.util.Collection
              [(column [(doto (identify! (CheckBox. (tr context-base "bone")) "show-bones")
@@ -6169,8 +7486,6 @@
                          (.setOnAction (ui/event-handler event (swap! state assoc :show-names (.isSelected ^CheckBox (.getSource event))))))])])
     (StackPane/setAlignment overlay Pos/BOTTOM_CENTER)
     (StackPane/setMargin overlay (Insets. 0.0 8.0 8.0 8.0))
-    (StackPane/setAlignment mode-overlay Pos/TOP_LEFT)
-    (StackPane/setMargin mode-overlay (Insets. 6.0))
     (.setPickOnBounds viewport false)
     (add-watch state ::selection-history
                (fn [_ _ before after]
@@ -6184,7 +7499,7 @@
                                             index (:selection-index current (dec (count history)))
                                             history (conj (subvec (vec history) 0 (inc index)) selected)]
                                         (assoc current :selection-history history :selection-index (dec (count history)))))))))))
-    (reset! context-ref (assoc context-base :export-compatibility-label export-status :current-frame current-frame :timeline-scroll timeline-scroll :layout-split layout-split :animation-dock bottom :inspector-scroll right :selection-path breadcrumb :tool-buttons tools :space-buttons space-buttons :group-keys (mapv vector group-keys group-properties) :auto-key-button auto-key :key-edited-button key-edited :palette-fields palette-fields :mix-overlay-choice mix-overlay-choice :workspace-choice workspace-choice :workspace-name workspace-name :mix-enabled-control nil :animation-choice animation-choice :skin-choice skin-choice :duration-field duration-field :play-button play-button :mode-choice mode-choice :tool-choice tool-choice :property-choice property-choice :interpolation-choice interpolation-choice :clip-name-field clip-name-field :refresh-curve (:refresh! curve) :curve curve))
+    (reset! context-ref (assoc context-base :export-compatibility-label export-status :current-frame current-frame :timeline-scroll timeline-scroll :layout-split layout-split :animation-dock bottom :inspector-scroll right :selection-path breadcrumb :tool-buttons tools :space-buttons space-buttons :group-keys (mapv vector group-keys group-properties) :auto-key-button auto-key :key-edited-button key-edited :palette-fields palette-fields :mix-overlay-choice mix-overlay-choice :workspace-choice workspace-choice :workspace-name workspace-name :mix-enabled-control nil :animation-choice animation-choice :skin-choice skin-choice :duration-field duration-field :play-button play-button :mode-choice mode-choice :mode-button mode-toggle :ghost-top-button ghost-top-btn :tool-choice tool-choice :property-choice property-choice :interpolation-choice interpolation-choice :clip-name-field clip-name-field :refresh-curve (:refresh! curve) :curve curve))
     (doseq [[property field] palette-fields]
       (install-palette-number-preview! (context) field property))
     (doseq [property ["scale-x" "scale-y"]
@@ -6242,21 +7557,20 @@
                               (set-selection! (context) nil nil)
                               (when (contains? #{:slot :bone :attachment} (:selected-kind @state))
                                 (sync-tree-selection! (context) items)))))))))
-    (.addAll (.getChildren viewport) ^java.util.Collection [background (:node renderer) canvas mode-overlay overlay])
+    (.addAll (.getChildren viewport) ^java.util.Collection [background (:node renderer) canvas overlay])
     (.setManaged background false)
     (.setManaged canvas false)
     (.setManaged ^Node (:node renderer) false)
-    (.setMinSize viewport 120.0 60.0)
+    (.setMinSize viewport 0.0 0.0)
     (.setMinHeight right 0.0)
     (.setMinHeight left 0.0)
-    (.add (.getChildren side) left)
-    (VBox/setVgrow left Priority/ALWAYS)
-    (.addAll (.getItems center) ^java.util.Collection [(responsive-tool-host viewport overlay palette) side details-pane])
-    (.setDividerPositions center (double-array [0.60 0.79]))
+    (.addAll (.getItems right-split) ^java.util.Collection [left details-pane])
+    (.setDividerPositions right-split (double-array [0.48]))
+    (.addAll (.getItems center) ^java.util.Collection [viewport-host right-split])
+    (.setDividerPositions center (double-array [0.74]))
     ;; The resource dock menu overlays the bottom-right corner of the editor.
     ;; Reserve only footer space so it cannot intercept the toolbar overflow.
-    (.setPadding toolbar (Insets. 2.0)) (.setPadding bottom (Insets. 0.0 20.0 0.0 0.0))
-    (.add (.getChildren side) 0 toolbar)
+    (.setPadding bottom (Insets. 0.0 20.0 0.0 0.0))
     (.setBottom root status)
     (.setMinHeight center 200.0)
     (.setMinHeight bottom 180.0)
@@ -6272,19 +7586,36 @@
                      (toString [value] (tr context-base (str "mode-" value)))
                      (fromString [value] value)))
     (let [timeline-content (doto (column [playback timeline-scroll]) (.setSpacing 0.0))
-          curve-content (doto (column [(:node curve)]) (.setSpacing 0.0))]
-      (.setContent ^Tab (.get (.getTabs timeline-tabs) 1) timeline-content)
-      (.setContent ^Tab (.get (.getTabs timeline-tabs) 0) curve-content)
+          curve-content (doto (column [(:node curve)]) (.setSpacing 0.0))
+          mixer-body (doto (column [clip-tools
+                                    (row [key-edited
+                                          (button context-base "key-shown" "key-shown"
+                                                  #(key-properties! (context) (mapv :property (timeline-tracks (context) (document (context))))))])
+                                    repeat-tools
+                                    (row [mix-tools mixer-tools])])
+                       (.setPadding (Insets. 6.0)))
+          mixer-scroll (doto (ScrollPane. mixer-body)
+                         (.setFocusTraversable false)
+                         (.setFitToWidth true))
+          mixer-dock-content (doto (column [mixer-scroll]) (.setSpacing 0.0))]
+      (.setContent ^Tab (.get (.getTabs timeline-tabs) 0) timeline-content)
+      (.setContent ^Tab (.get (.getTabs timeline-tabs) 1) curve-content)
+      (.setContent ^Tab (.get (.getTabs timeline-tabs) 2) mixer-dock-content)
+      (.setContent ^Tab (.get (.getTabs timeline-tabs) 3) event-content)
       (VBox/setVgrow timeline-scroll Priority/ALWAYS)
       (VBox/setVgrow (:node curve) Priority/ALWAYS)
+      (VBox/setVgrow mixer-scroll Priority/ALWAYS)
       (VBox/setVgrow event-log Priority/ALWAYS)
       (.addListener (.selectedIndexProperty (.getSelectionModel timeline-tabs))
                     (reify ChangeListener
                       (changed [_ _ _ index]
-                        (.remove (.getChildren timeline-content) playback)
-                        (.remove (.getChildren ^VBox (:transport-host curve)) playback)
-                        (.remove (.getChildren event-content) playback)
-                        (.add (.getChildren ^VBox (nth [(:transport-host curve) timeline-content event-content] (int index))) (if (= 0 (int index)) 1 0) playback)))))
+                        (let [idx (int index)]
+                          (.remove (.getChildren timeline-content) playback)
+                          (.remove (.getChildren ^VBox (:transport-host curve)) playback)
+                          (.remove (.getChildren mixer-dock-content) playback)
+                          (.remove (.getChildren event-content) playback)
+                          (.add (.getChildren ^VBox (nth [timeline-content (:transport-host curve) mixer-dock-content event-content] idx))
+                                (if (= 1 idx) 1 0) playback))))))
     (.setConverter property-choice
                    (proxy [StringConverter] []
                      (toString [value]
@@ -6293,8 +7624,9 @@
                          (track-title (context) track) (str value)))
                      (fromString [value] value)))
     (install-transport-shortcuts! (context))
+    (install-global-shortcuts! (context))
     (install-animation-toolbar! (context) playback (first (.getChildren ^VBox (:transport-host curve))))
-    ;; Switch through the other tab so the shared transport is parented correctly.
+    ;; Switch through curves tab once so the shared transport is parented cleanly, then land on Timeline (Dopesheet).
     (.select (.getSelectionModel timeline-tabs) 1)
     (.select (.getSelectionModel timeline-tabs) 0)
     (VBox/setVgrow timeline-tabs Priority/ALWAYS)

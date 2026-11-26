@@ -109,7 +109,21 @@
                                         (not (string/includes? reference ":"))
                                         (not (string/includes? reference "\\"))) reference)
             :ghosting (true? (:ghosting value))
-            :show-workspace-peers (true? (:show-workspace-peers value))}
+            :ghost-before (long (finite :ghost-before 1.0 0.0 10.0))
+            :ghost-after (long (finite :ghost-after 1.0 0.0 10.0))
+            :ghost-step (finite :ghost-step 3.0 1.0 30.0)
+            :ghost-opacity (finite :ghost-opacity 0.22 0.02 0.85)
+            :ghost-while-playing (true? (:ghost-while-playing value))
+            :ghost-selected-only (true? (:ghost-selected-only value))
+            :ghost-before-color (or (:ghost-before-color value) [0.4 0.7 1.0])
+            :ghost-after-color (or (:ghost-after-color value) [1.0 0.5 0.3])
+            :show-workspace-peers (true? (:show-workspace-peers value))
+            :sync-peer-animations (true? (:sync-peer-animations value))
+            :export-create-go-bones (not (false? (get value :export-create-go-bones true)))
+            :atlas-trim (true? (:atlas-trim value))
+            :atlas-rotate (true? (:atlas-rotate value))
+            :atlas-pma (true? (:atlas-pma value))
+            :atlas-pot (true? (:atlas-pot value))}
            (coll/into-> [:show-bones :show-images] {} (map (fn [key] [key (not (false? (get value key)))])))
            {:show-names (true? (:show-names value))})))
 

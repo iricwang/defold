@@ -13,15 +13,17 @@
 ;; specific language governing permissions and limitations under the License.
 
 (ns editor.skeletal-animation-curve-view
-  "Scalar animation curves with absolute Bezier handles and batch selection."
-  (:require [clojure.string :as string]
+  "Scalar animation curves with absolute Bezier handles, easing presets,
+  unified/broken/auto tangents, slot color channel extraction and batch selection."
+  (:require [clojure.data.json :as json]
+            [clojure.string :as string]
             [editor.ui :as ui]
             [util.coll :as coll])
   (:import [javafx.beans.property DoubleProperty]
            [javafx.beans.value ChangeListener]
            [javafx.scene.canvas Canvas GraphicsContext]
            [javafx.scene.input KeyCode MouseButton MouseEvent ScrollEvent]
-           [javafx.scene.control Button Label ScrollPane Slider TextField ToggleButton ToolBar Tooltip]
+           [javafx.scene.control Button ComboBox Label ScrollPane Slider TextField ToggleButton ToolBar Tooltip]
            [javafx.scene.layout BorderPane HBox Priority StackPane VBox]
            [javafx.scene.paint Color]
            [javafx.scene.shape Circle SVGPath]
@@ -132,11 +134,15 @@
       (let [key (:key segment) right (:right segment)
             curve (or (get (:curves drag) [(:active-track state) (:time key)]) (:curve key))
             handles (handle-points bounds curve)
-            endpoints (mapv #(value->point bounds [(:time %) (:value %)]) [key right])]
+            endpoints (mapv #(value->point bounds [(:time %) (:value %)]) [key right])
+            handle-color (case (:tangent-mode state :unified)
+                           :broken (Color/web "#f4b36c")
+                           :auto (Color/web "#73cae5")
+                           (Color/web "#b9e69b"))]
         (.setStroke gc (Color/web "#8d949d")) (.setLineWidth gc 1.0)
         (doseq [[[x y] [hx hy]] (mapv vector endpoints handles)]
           (.strokeLine gc x y hx hy)
-          (.setFill gc (Color/web "#b9e69b")) (.fillOval gc (- hx 3.5) (- hy 3.5) 7.0 7.0))))
+          (.setFill gc handle-color) (.fillOval gc (- hx 3.5) (- hy 3.5) 7.0 7.0))))
     (when-let [time (:time state)]
       (let [[x _] (value->point bounds [time 0.0])]
         (.setStroke gc (Color/web "#76d7d4")) (.setLineWidth gc 1.0)
@@ -188,7 +194,12 @@
                          (assoc state :keys (:keys channel) :bounds bounds :overlay true
                                 :selected-time (when active (:selected-time state))
                                 :selected-key nil :active-track (:property channel)
-                                :color (get {"rotation" "#80db38" "x" "#dc7373" "y" "#83c97f"} (:property-name channel (:property channel)) (nth colors (mod index (count colors)))))
+                                :color (get {"rotation" "#80db38" "x" "#dc7373" "y" "#83c97f"
+                                             "color-r" "#eb5757" "color-g" "#6fcf97" "color-b" "#56ccf2" "color-a" "#f2f2f2"
+                                             "light-r" "#eb5757" "light-g" "#6fcf97" "light-b" "#56ccf2" "light-a" "#f2f2f2"
+                                             "dark-r" "#a84444" "dark-g" "#448a5e" "dark-b" "#3b7ea1"}
+                                            (:property-name channel (:property channel))
+                                            (nth colors (mod index (count colors)))))
                          drag))))))
 
 (defn- channels [state]
@@ -219,6 +230,168 @@
     [(+ (:time key) dt) (+ (:value key) (* dt outgoing))
      (- (:time right) dt) (- (:value right) (* dt incoming))]))
 
+(def easing-presets
+  "Standard Spine / DragonBones easing preset definitions in normalized [cx1 cy1 cx2 cy2] space."
+  {:linear {:interpolation "linear"}
+   :stepped {:interpolation "stepped"}
+   :ease-in {:interpolation "bezier" :normalized [0.42 0.0 1.0 1.0]}
+   :ease-out {:interpolation "bezier" :normalized [0.0 0.0 0.58 1.0]}
+   :ease-in-out {:interpolation "bezier" :normalized [0.42 0.0 0.58 1.0]}
+   :overshoot {:interpolation "bezier" :normalized [0.34 1.56 0.64 1.0]}
+   :anticipate {:interpolation "bezier" :normalized [0.36 0.0 0.66 -0.56]}
+   :bounce-out {:interpolation "bezier" :normalized [0.22 1.28 0.36 1.0]}})
+
+(defn apply-easing-preset
+  "Apply a named easing preset (or custom normalized [cx1 cy1 cx2 cy2] vector)
+  to a {:key {:time :value} :right {:time :value}} segment.
+  Returns {:interpolation \"linear\"|\"stepped\"|\"bezier\" :curve [t1 v1 t2 v2]}."
+  [{:keys [key right]} preset]
+  (let [spec (if (keyword? preset) (get easing-presets preset) {:interpolation "bezier" :normalized preset})]
+    (when-not spec
+      (throw (ex-info "Unknown curve easing preset." {:preset preset})))
+    (if (not= "bezier" (:interpolation spec))
+      {:interpolation (:interpolation spec)}
+      (let [[cx1 cy1 cx2 cy2] (:normalized spec)
+            t0 (double (:time key))
+            v0 (double (:value key))
+            t1 (double (:time right))
+            v1 (double (:value right))
+            dt (- t1 t0)
+            dv (- v1 v0)]
+        {:interpolation "bezier"
+         :curve [(+ t0 (* dt (double cx1))) (+ v0 (* dv (double cy1)))
+                 (+ t0 (* dt (double cx2))) (+ v0 (* dv (double cy2)))]}))))
+
+(defn recompute-auto-tangents
+  "Recalculate smooth Catmull-Rom Bezier handles for keys with :tangent-mode :auto
+  (or all bezier keys when force-all is true) after keyframes move or change value."
+  [keys force-all]
+  (let [n (count keys)]
+    (mapv (fn [index]
+            (let [key (nth keys index)]
+              (if (and (< index (dec n))
+                       (or (= :auto (:tangent-mode key))
+                           (and force-all (= "bezier" (:interpolation key)))))
+                (let [right (nth keys (inc index))
+                      previous (get keys (dec index) key)
+                      following (get keys (+ index 2) right)]
+                  (assoc key
+                    :interpolation "bezier"
+                    :curve (tangent-curve {:key key :right right :previous previous :following following} :smooth)))
+                key)))
+          (range n))))
+
+(defn adjust-tangent-handles
+  "Adjust a Bezier handle on a shared keyframe according to tangent-mode:
+    :broken  - moves only the dragged side (ideal for bounce/contact sharp corners)
+    :unified - mirrors slope across the shared keyframe while keeping neighbor handle dt
+    :auto    - same as :unified on manual drag, switching key tangent-mode to :unified.
+  side is :outgoing (moving right-seg's first handle) or :incoming (moving left-seg's second handle).
+  Returns {:left-curve [...] :right-curve [...]}."
+  [left-seg right-seg side [hx hy] tangent-mode]
+  (let [left-curve (:curve (:key left-seg))
+        right-curve (:curve (:key right-seg))
+        pivot (:key right-seg)
+        pt (double (:time pivot))
+        pv (double (:value pivot))]
+    (case side
+      :outgoing
+      (let [nt1 (max pt (min (double (:time (:right right-seg))) (double hx)))
+            nv1 (double hy)
+            new-right (when right-curve (assoc right-curve 0 nt1 1 nv1))
+            new-left (if (and left-curve (not= :broken tangent-mode))
+                       (let [dt-out (- nt1 pt)
+                             lt0 (double (:time (:key left-seg)))
+                             prev-dt (max 1.0e-5 (- pt (double (nth left-curve 2))))
+                             slope (if (> (abs dt-out) 1.0e-6) (/ (- nv1 pv) dt-out) 0.0)
+                             mirror-t (max lt0 (- pt prev-dt))
+                             mirror-v (- pv (* slope (- pt mirror-t)))]
+                         (assoc left-curve 2 mirror-t 3 mirror-v))
+                       left-curve)]
+        {:left-curve new-left :right-curve new-right})
+
+      :incoming
+      (let [lt0 (double (:time (:key left-seg)))
+            nt2 (max lt0 (min pt (double hx)))
+            nv2 (double hy)
+            new-left (when left-curve (assoc left-curve 2 nt2 3 nv2))
+            new-right (if (and right-curve (not= :broken tangent-mode))
+                        (let [dt-in (- pt nt2)
+                              rt1 (double (:time (:right right-seg)))
+                              next-dt (max 1.0e-5 (- (double (nth right-curve 0)) pt))
+                              slope (if (> (abs dt-in) 1.0e-6) (/ (- pv nv2) dt-in) 0.0)
+                              mirror-t (min rt1 (+ pt next-dt))
+                              mirror-v (+ pv (* slope (- mirror-t pt)))]
+                          (assoc right-curve 0 mirror-t 1 mirror-v))
+                        right-curve)]
+        {:left-curve new-left :right-curve new-right})
+
+      (throw (ex-info "Tangent handle side must be :incoming or :outgoing." {:side side})))))
+
+(defn- hex-channel ^double [hex index]
+  (let [offset (* 2 index)]
+    (if (and (string? hex) (>= (count hex) (+ offset 2)))
+      (/ (double (Integer/parseInt (subs hex offset (+ offset 2)) 16)) 255.0)
+      1.0)))
+
+(defn slot-color-channels
+  "Extract scalar RGBA and dark-RGB curve channels for a slot from a document's
+  preserved Spine JSON animation so slot color curves can be displayed and edited
+  in the multi-channel Graph View."
+  [document animation-id slot-id]
+  (let [source (if-let [raw (:spine-source document)] (json/read-str raw) {})
+        slot-tracks (get-in source ["animations" animation-id "slots" slot-id] {})
+        extract (fn extract-channels [frames ch-specs]
+                  (mapv (fn [{:keys [id label index color-key]}]
+                          {:owner slot-id
+                           :property (str slot-id ":" id)
+                           :property-name id
+                           :label label
+                           :discrete false
+                           :keys (mapv (fn [frame]
+                                         (let [v (if (= :alpha color-key)
+                                                   (double (get frame "value" 1.0))
+                                                   (hex-channel (get frame color-key) index))
+                                               curve (get frame "curve")
+                                               base (* 4 index)]
+                                           (cond-> {:time (double (get frame "time" 0.0))
+                                                    :value v
+                                                    :interpolation (cond (= "stepped" curve) "stepped"
+                                                                         (vector? curve) "bezier"
+                                                                         :else "linear")}
+                                             (and (vector? curve) (>= (count curve) (+ base 4)))
+                                             (assoc :curve (subvec curve base (+ base 4))))))
+                                       frames)})
+                        ch-specs))]
+    (into []
+          (concat
+            (when-let [frames (coll/not-empty (get slot-tracks "rgba"))]
+              (extract frames [{:id "color-r" :label "R" :index 0 :color-key "color"}
+                               {:id "color-g" :label "G" :index 1 :color-key "color"}
+                               {:id "color-b" :label "B" :index 2 :color-key "color"}
+                               {:id "color-a" :label "A" :index 3 :color-key "color"}]))
+            (when-let [frames (coll/not-empty (get slot-tracks "rgb"))]
+              (extract frames [{:id "color-r" :label "R" :index 0 :color-key "color"}
+                               {:id "color-g" :label "G" :index 1 :color-key "color"}
+                               {:id "color-b" :label "B" :index 2 :color-key "color"}]))
+            (when-let [frames (coll/not-empty (get slot-tracks "alpha"))]
+              (extract frames [{:id "color-a" :label "A" :index 0 :color-key :alpha}]))
+            (when-let [frames (coll/not-empty (get slot-tracks "rgba2"))]
+              (extract frames [{:id "light-r" :label "Light R" :index 0 :color-key "light"}
+                               {:id "light-g" :label "Light G" :index 1 :color-key "light"}
+                               {:id "light-b" :label "Light B" :index 2 :color-key "light"}
+                               {:id "light-a" :label "Light A" :index 3 :color-key "light"}
+                               {:id "dark-r" :label "Dark R" :index 0 :color-key "dark"}
+                               {:id "dark-g" :label "Dark G" :index 1 :color-key "dark"}
+                               {:id "dark-b" :label "Dark B" :index 2 :color-key "dark"}]))
+            (when-let [frames (coll/not-empty (get slot-tracks "rgb2"))]
+              (extract frames [{:id "light-r" :label "Light R" :index 0 :color-key "light"}
+                               {:id "light-g" :label "Light G" :index 1 :color-key "light"}
+                               {:id "light-b" :label "Light B" :index 2 :color-key "light"}
+                               {:id "dark-r" :label "Dark R" :index 0 :color-key "dark"}
+                               {:id "dark-g" :label "Dark G" :index 1 :color-key "dark"}
+                               {:id "dark-b" :label "Dark B" :index 2 :color-key "dark"}]))))))
+
 (defn- make-view-impl [source-state commit-curves!]
   (let [canvas (doto (Canvas. 600.0 180.0) (.setId "skeletal-curve-canvas") (.setFocusTraversable true))
         node (doto (StackPane.) (.setId "skeletal-curve-editor") (.setMinSize 100.0 80.0))
@@ -230,6 +403,7 @@
         source-token (atom nil)
         selection (atom nil)
         active (atom nil)
+        tangent-mode (atom :unified)
         read-state! (fn read-curve-state []
                       (let [state (source-state)
                             token (:selection-token state)
@@ -240,7 +414,26 @@
                             selected (if (contains? state :selected-refs) (:selected-refs state)
                                          (if (some? @selection) @selection (if time #{[track time]} #{})))]
                         (-> state (dissoc :selected-key)
-                            (assoc :view-range @view-range :keys (:keys channel) :active-track track :selected-time (when (contains? selected [track time]) time) :selected-refs selected))))
+                            (assoc :view-range @view-range :keys (:keys channel) :active-track track :tangent-mode (or (:tangent-mode state) @tangent-mode) :selected-time (when (contains? selected [track time]) time) :selected-refs selected))))
+        neighbor-segment (fn neighbor-segment [state track key-time side]
+                           (when-let [ch (coll/first-where #(= track (:property %)) (channels state))]
+                             (let [ks (:keys ch)
+                                   n (count ks)]
+                               (case side
+                                 :left (loop [i 0]
+                                         (when (< i (dec n))
+                                           (let [k (nth ks i) r (nth ks (inc i))]
+                                             (if (and (== (double (:time r)) (double key-time))
+                                                      (= "bezier" (:interpolation k)))
+                                               {:key (assoc k :track track) :right r}
+                                               (recur (inc i))))))
+                                 :right (loop [i 0]
+                                          (when (< i (dec n))
+                                            (let [k (nth ks i) r (nth ks (inc i))]
+                                              (if (and (== (double (:time k)) (double key-time))
+                                                       (= "bezier" (:interpolation k)))
+                                                {:key (assoc k :track track) :right r}
+                                                (recur (inc i))))))))))
         last-token (atom nil)
         refresh (fn refresh-curves []
                   (let [original (read-state!)
@@ -280,7 +473,16 @@
         tangents! (fn edit-tangents [mode]
                     (let [changes (mapv (fn [segment] {:key (:key segment) :curve (tangent-curve segment mode)})
                                         (selected-segments (read-state!)))]
-                      (when (pos? (count changes)) (commit-curves! changes) (refresh))))]
+                      (when (pos? (count changes)) (commit-curves! changes) (refresh))))
+        apply-preset! (fn apply-curve-preset [preset]
+                        (let [changes (mapv (fn [segment]
+                                              (let [spec (apply-easing-preset segment preset)]
+                                                {:key (:key segment)
+                                                 :curve (if (= "bezier" (:interpolation spec))
+                                                          (:curve spec)
+                                                          (:interpolation spec))}))
+                                            (selected-segments (read-state!)))]
+                          (when (pos? (count changes)) (commit-curves! changes) (refresh))))]
     (.add (.getChildren node) canvas)
     (.bind (.widthProperty canvas) (.widthProperty node))
     (.bind (.heightProperty canvas) (.heightProperty node))
@@ -310,10 +512,19 @@
                                 (< (second point) (:top bounds))
                                 (do (when-let [f (:on-time! state)] (f (max 0.0 (first (point->value bounds point)))))
                                     (reset! navigation {:scrub true}))
-                                handle (let [segments (filterv #(= "bezier" (get-in % [:key :interpolation])) (selected-segments state))]
-                                         (reset! drag {:key (assoc key :track (:active-track state)) :handle handle :bounds bounds
-                                                       :segments segments :origin (subvec (:curve key) (* handle 2) (+ (* handle 2) 2))
-                                                       :curves (coll/into-> segments {} (map (fn [{:keys [key]}] [[(:track key) (:time key)] (:curve key)])))})
+                                handle (let [segments (filterv #(= "bezier" (get-in % [:key :interpolation])) (selected-segments state))
+                                             seg (selected-segment state)
+                                             active-track (:active-track state)
+                                             primary-seg (when seg {:key (assoc (:key seg) :track active-track) :right (:right seg)})
+                                             adj (when (and primary-seg (= 1 (count segments)))
+                                                   (if (zero? handle)
+                                                     (neighbor-segment state active-track (:time (:key seg)) :left)
+                                                     (neighbor-segment state active-track (:time (:right seg)) :right)))
+                                             all-segments (cond-> segments adj (conj adj))]
+                                         (reset! drag {:key (assoc key :track active-track) :handle handle :bounds bounds
+                                                       :primary-seg primary-seg :adjacent adj :tangent-mode @tangent-mode
+                                                       :segments all-segments :origin (subvec (:curve key) (* handle 2) (+ (* handle 2) 2))
+                                                       :curves (coll/into-> all-segments {} (map (fn [{:keys [key]}] [[(:track key) (:time key)] (:curve key)])))})
                                          (.consume ^MouseEvent event))
                                 hit (let [ref [(:track hit) (:time hit)]]
                                       (reset! active ref)
@@ -359,16 +570,24 @@
                                 (when (> (Math/hypot (- (first point) (first origin)) (- (second point) (second origin))) 3.0)
                                   (swap! key-drag assoc :changes (mapv (fn [key] {:key key :time (+ (:time key) dt) :value (+ (:value key) dv)}) keys)))
                                 (refresh) (.consume ^MouseEvent event))
-                              @drag (let [{:keys [bounds handle origin segments]} @drag
+                              @drag (let [{:keys [bounds handle origin segments primary-seg adjacent tangent-mode]} @drag
                                           target (point->value bounds point)
                                           delta (mapv - target origin)]
                                       (swap! drag assoc :curves
-                                             (coll/into-> segments {}
-                                               (map (fn [{:keys [key right]}]
-                                                      (let [curve (:curve key) index (* handle 2)]
-                                                        [[(:track key) (:time key)]
-                                                         (assoc curve index (max (:time key) (min (:time right) (+ (nth curve index) (first delta))))
-                                                                (inc index) (+ (nth curve (inc index)) (second delta)))])))))
+                                             (if (and primary-seg adjacent)
+                                               (let [side (if (zero? handle) :outgoing :incoming)
+                                                     left-seg (if (zero? handle) adjacent primary-seg)
+                                                     right-seg (if (zero? handle) primary-seg adjacent)
+                                                     {:keys [left-curve right-curve]} (adjust-tangent-handles left-seg right-seg side target tangent-mode)]
+                                                 (cond-> {}
+                                                   left-curve (assoc [(get-in left-seg [:key :track]) (get-in left-seg [:key :time])] left-curve)
+                                                   right-curve (assoc [(get-in right-seg [:key :track]) (get-in right-seg [:key :time])] right-curve)))
+                                               (coll/into-> segments {}
+                                                 (map (fn [{:keys [key right]}]
+                                                        (let [curve (:curve key) index (* handle 2)]
+                                                          [[(:track key) (:time key)]
+                                                           (assoc curve index (max (:time key) (min (:time right) (+ (nth curve index) (first delta))))
+                                                                  (inc index) (+ (nth curve (inc index)) (second delta)))]))))))
                                       (refresh) (.consume ^MouseEvent event))
                               @marquee (let [{:keys [start baseline extend]} @marquee
                                              state (read-state!) bounds (graph-bounds (.getWidth canvas) (.getHeight canvas) state)
@@ -431,7 +650,13 @@
               (let [bounds (graph-bounds (.getWidth canvas) (.getHeight canvas) (read-state!))
                     point [(+ (:left bounds) (* 0.5 (:width bounds))) (+ (:top bounds) (* 0.5 (:height bounds)))]]
                 (reset! view-range (zoom-range bounds point [factor 1.0])) (refresh)))
-     :view-range (fn current-range [] @view-range) :interpolate! interpolate! :tangents! tangents! :select-all! select-all!
+     :view-range (fn current-range [] @view-range) :interpolate! interpolate! :tangents! tangents! :apply-preset! apply-preset!
+     :tangent-mode (fn current-tangent-mode [] @tangent-mode)
+     :set-tangent-mode! (fn set-tangent-mode [mode]
+                          (when (contains? #{:unified :broken :auto} mode)
+                            (reset! tangent-mode mode)
+                            (refresh)))
+     :select-all! select-all!
      :selected-refs (fn selected-refs [] (:selected-refs (read-state!)))
      :set-selection! (fn set-selection [refs]
                        (reset! selection (set refs)) (reset! active (first refs)) (publish-selection!) (refresh))}))
@@ -514,6 +739,31 @@
                    ["flat" "M1,8 L17,8 M9,5 L9,11"]
                    ["ease-in" "M1,14 C2,3 7,2 17,2"]
                    ["ease-out" "M1,14 C11,14 16,13 17,2"]])
+        preset-box (doto (ComboBox.)
+                     (.setId "skeletal-curve-preset")
+                     (.setFocusTraversable false)
+                     (.setPrefWidth 112.0)
+                     (.setPromptText (title "preset"))
+                     (.setTooltip (Tooltip. (title "preset"))))
+        _ (let [^java.util.Collection preset-items ["linear" "stepped" "ease-in" "ease-out" "ease-in-out" "overshoot" "anticipate" "bounce-out"]]
+            (.setAll (.getItems preset-box) preset-items))
+        _ (.setOnAction preset-box
+                        (ui/event-handler _
+                          (when-let [v (.getValue preset-box)]
+                            ((:apply-preset! view) (keyword (str v)))
+                            (reset! preset (str v)))))
+        tangent-box (doto (ComboBox.)
+                      (.setId "skeletal-curve-tangent-mode")
+                      (.setFocusTraversable false)
+                      (.setPrefWidth 96.0)
+                      (.setTooltip (Tooltip. (title "tangent-mode"))))
+        _ (let [^java.util.Collection tangent-items ["unified" "broken" "auto"]]
+            (.setAll (.getItems tangent-box) tangent-items))
+        _ (.setValue tangent-box "unified")
+        _ (.setOnAction tangent-box
+                        (ui/event-handler _
+                          (when-let [v (.getValue tangent-box)]
+                            ((:set-tangent-mode! view) (keyword (str v))))))
         frame (doto (Button. (title "frame")) (.setId "skeletal-curve-frame") (.setFocusTraversable false))
         auto (doto (ToggleButton. (title "auto")) (.setId "skeletal-curve-auto") (.setSelected true) (.setFocusTraversable false))
         refresh (fn refresh-multichannel []
@@ -554,12 +804,13 @@
                       (doseq [^ToggleButton control buttons]
                         (let [kind (subs (.getId control) (count "skeletal-curve-"))]
                           (.setDisable control (zero? (count segments)))
-                          (.setSelected control (if @preset (= kind @preset) (= #{kind} kinds))))))
+                          (.setSelected control (if @preset (= kind @preset) (= #{kind} kinds)))))
+                      (.setDisable preset-box (zero? (count segments))))
                     (.setSelected auto (nil? ((:view-range view))))
                     ((:refresh! view))))]
     (.setOnAction frame (ui/event-handler _ ((:frame! view)) (refresh)))
     (.setOnAction auto (ui/event-handler _ ((:auto! view) (.isSelected auto)) (refresh)))
-    (.addAll (.getItems strip) ^java.util.Collection (into buttons [frame auto]))
+    (.addAll (.getItems strip) ^java.util.Collection (into buttons [preset-box tangent-box frame auto]))
     (.addListener (.textProperty filter-field)
                   (reify ChangeListener (changed [_ _ _ value]
                                           (reset! query (string/lower-case (str value))) (refresh))))

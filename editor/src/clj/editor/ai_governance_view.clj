@@ -154,8 +154,10 @@
                               (run! #(files/apply! root plan)
                                     (fn applied [_] (changed!) (.setText status "已应用并保存恢复记录；请重新打开受影响的页签。")
                                       (.setText preview (str "应用完成\n\n" (describe-plan plan))))))))
-    (let [split (doto (SplitPane.) (.setOrientation Orientation/VERTICAL))
+    (let [split (doto (SplitPane.) (.setOrientation Orientation/VERTICAL) (.setMinSize 0.0 0.0))
           footer (doto (VBox. 8.0) (.setPadding (Insets. 12.0)))]
+      (.setMinSize tabs 0.0 0.0)
+      (.setMinSize preview 0.0 0.0)
       (.addAll (.getItems split) ^java.util.Collection [tabs preview]) (.setDividerPositions split (double-array [0.46]))
       (.addAll (.getChildren footer) ^java.util.Collection [status confirm])
       (.setCenter pane split) (.setBottom pane footer))

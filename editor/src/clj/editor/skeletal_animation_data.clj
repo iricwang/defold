@@ -1782,8 +1782,28 @@
   [text]
   (import-spine-json-impl text nil))
 
+(defn- key->string [k]
+  (cond (string? k) k
+        (keyword? k) (subs (str k) 1)
+        :else (str k)))
+
+(defn- normalize-pose-library [document]
+  (if-let [lib (:pose-library document)]
+    (if (map? lib)
+      (assoc document :pose-library
+             (into {}
+                   (map (fn [[pose-name bones-map]]
+                          [(key->string pose-name)
+                           (if (map? bones-map)
+                             (into {} (map (fn [[bone-id vals]] [(key->string bone-id) vals])) bones-map)
+                             {})]))
+                   lib))
+      document)
+    document))
+
 (defn- upgrade-document [document]
-  (let [needs-ik (coll/any? #(not (contains? % :softness)) (:ik document))
+  (let [document (normalize-pose-library document)
+        needs-ik (coll/any? #(not (contains? % :softness)) (:ik document))
         needs-transform (not (contains? document :transform))
         needs-path (not (contains? document :path))
         needs-physics (not (contains? document :physics))]

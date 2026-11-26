@@ -1,8 +1,8 @@
 {
   "schema": 1,
   "channel": "dev",
-  "revision": 138,
-  "version": "1.14.2-patch.138",
+  "revision": 148,
+  "version": "1.14.2-patch.148",
   "repository": "iricwang/defold",
-  "notes": "Spine editor: redesign Skeleton Hierarchy Tree panel with Spine 4.2 layout, filters, visibility dots, drag reparenting, and quick-action toolbar."
+  "notes": "Add Spine & Skeletal category group and editable custom file extension suffix input (single/multi-ext and '*' wildcards) to the Assets pane filter bar"
 }

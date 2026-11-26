@@ -15,7 +15,8 @@
 (ns editor.skeletal-animation-preview-export
   "Streaming frame exports. Publish only complete output."
   (:require [clojure.data.json :as json]
-            [clojure.java.io :as io])
+            [clojure.java.io :as io]
+            [clojure.string :as string])
   (:import [java.awt Color]
            [java.awt.image BufferedImage]
            [java.io ByteArrayOutputStream File RandomAccessFile]
@@ -150,18 +151,72 @@
       (mapv (fn [index time] {:index index :time time :x (* (mod index columns) width) :y (* (quot index columns) height)
                               :width width :height height}) (range (count times)) times))))
 
+(defn ffmpeg-command
+  "Build an ffmpeg command-line vector for encoding a PNG frame sequence into
+  :mp4 (H.264 + optional muxed event audio) or :webm (VP9 with alpha channel)."
+  [ffmpeg-bin format frame-pattern output-file fps audio-tracks]
+  (let [base [(or ffmpeg-bin "ffmpeg") "-y" "-framerate" (str (double fps)) "-i" (str frame-pattern)]
+        audio-inputs (into [] (mapcat (fn [{:keys [file]}] ["-i" (str file)])) audio-tracks)
+        audio-filter (when (pos? (count audio-tracks))
+                       (let [delays (map-indexed
+                                      (fn [idx {:keys [time volume]}]
+                                        (let [ms (long (Math/round (* 1000.0 (max 0.0 (double (or time 0.0))))))
+                                              vol (double (or volume 1.0))]
+                                          (str "[" (inc idx) ":a]adelay=" ms "|" ms ",volume=" vol "[a" idx "]")))
+                                      audio-tracks)
+                             labels (apply str (map #(str "[a" % "]") (range (count audio-tracks))))
+                             mix (if (= 1 (count audio-tracks))
+                                   (str (first delays))
+                                   (str (string/join ";" delays) ";" labels "amix=inputs=" (count audio-tracks) ":normalize=0[aout]"))
+                             out-map (if (= 1 (count audio-tracks)) "[a0]" "[aout]")]
+                         {:filter mix :map out-map}))
+        codec-args (case format
+                     :mp4 (cond-> ["-c:v" "libx264" "-pix_fmt" "yuv420p" "-movflags" "+faststart"]
+                            audio-filter (into ["-c:a" "aac" "-shortest"]))
+                     :webm (cond-> ["-c:v" "libvpx-vp9" "-pix_fmt" "yuva420p" "-auto-alt-ref" "0" "-b:v" "0" "-crf" "30"]
+                             audio-filter (into ["-c:a" "libopus" "-shortest"])))]
+    (cond-> (into base audio-inputs)
+      audio-filter (into ["-filter_complex" (:filter audio-filter) "-map" "0:v" "-map" (:map audio-filter)])
+      true (into codec-args)
+      true (conj (str output-file)))))
+
+(defn- write-ffmpeg-video! [^File staging format times fps frame! {:keys [ffmpeg-bin audio-tracks]}]
+  (let [frames-dir (io/file staging ".frames")
+        _ (.mkdirs frames-dir)
+        _ (doseq [[index time] (map-indexed vector times)]
+            (let [name (clojure.core/format "frame_%05d.png" (long index))]
+              (ImageIO/write ^BufferedImage (frame! time) "png" (io/file frames-dir name))))
+        pattern (.getAbsolutePath (io/file frames-dir "frame_%05d.png"))
+        output-file (io/file staging (str "animation." (name format)))
+        cmd (ffmpeg-command ffmpeg-bin format pattern (.getAbsolutePath output-file) fps audio-tracks)
+        pb (doto (ProcessBuilder. ^java.util.List cmd)
+             (.redirectErrorStream true))]
+    (try
+      (let [proc (.start pb)
+            out (slurp (.getInputStream proc))
+            code (.waitFor proc)]
+        (when-not (zero? code)
+          (throw (ex-info (str "ffmpeg video encoding failed (exit " code "): " out) {:exit code :format format}))))
+      (catch java.io.IOException e
+        (throw (ex-info (str (string/upper-case (name format)) " export requires ffmpeg on PATH (or use PNG / GIF / AVI).")
+                        {:format format :cause (.getMessage e)})))
+      (finally
+        (when (.exists frames-dir)
+          (doseq [f (reverse (vec (file-seq frames-dir)))] (io/delete-file f true)))))))
+
 (defn export!
   "Export into a NEW directory. frame! returns an ARGB image for a time.
-  format: :png, :gif, :avi (MJPEG), :sheet (PNG + rectangles)."
+  format: :png, :gif, :avi (MJPEG), :mp4 (H.264 + audio), :webm (VP9 alpha),
+  :sheet (PNG + rectangles)."
   [destination {:keys [format duration fps width height] :as options} frame!]
   (let [times (frame-times duration fps)
         destination (.getCanonicalFile (io/file destination))
         parent (.getParentFile destination)]
-    (when-not (and (contains? #{:png :gif :avi :sheet} format)
+    (when-not (and (contains? #{:png :gif :avi :mp4 :webm :sheet} format)
                    (integer? width) (integer? height) (<= 1 width 4096) (<= 1 height 4096))
       (throw (ex-info "Select a supported format and dimensions between 1 and 4096." {})))
     (when (and (= :gif format) (> fps 100))
-      (throw (ex-info "GIF supports at most 100 FPS. Use PNG or AVI for higher rates." {})))
+      (throw (ex-info "GIF supports at most 100 FPS. Use PNG, AVI, MP4 or WebM for higher rates." {})))
     (when (.exists destination) (throw (ex-info "Choose a new export directory; existing output is never overwritten." {})))
     (when-not (.isDirectory parent) (throw (ex-info "Export parent directory does not exist." {})))
     (let [staging (.toFile (Files/createTempDirectory (.toPath parent) ".skeletal-export-" (make-array java.nio.file.attribute.FileAttribute 0)))
@@ -178,8 +233,9 @@
                                       {:index index :time time :file name})) (range (count times)) times)
                        :gif (do (write-gif! (io/file staging "animation.gif") times fps checked-frame!) times)
                        :avi (do (write-avi! (io/file staging "animation.avi") times fps width height checked-frame!) times)
+                       (:mp4 :webm) (do (write-ffmpeg-video! staging format times fps checked-frame! options) times)
                        :sheet (write-sheet! (io/file staging "animation.png") times width height checked-frame!))]
-          (spit (io/file staging "manifest.json") (json/write-str (assoc options :frames frames)))
+          (spit (io/file staging "manifest.json") (json/write-str (assoc (dissoc options :audio-tracks) :frames frames)))
           (Files/move (.toPath staging) (.toPath destination) (make-array java.nio.file.CopyOption 0))
           {:directory (.getPath destination) :frames (count times) :format format})
         (finally

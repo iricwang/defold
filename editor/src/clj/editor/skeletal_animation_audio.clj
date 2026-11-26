@@ -23,7 +23,8 @@
   (:import [java.io File]
            [java.nio.file Files LinkOption]
            [java.util UUID]
-           [javafx.scene.media AudioClip]))
+           [javafx.scene.media AudioClip]
+           [javax.sound.sampled AudioFormat$Encoding AudioSystem]))
 
 (set! *warn-on-reflection* true)
 
@@ -135,3 +136,73 @@
   Muting, seeking, stopping and disposal invalidate pending playback requests."
   [project-root report-error!]
   (make-player* project-root report-error! {:load! load-clip! :play! play-clip! :stop! stop-clip!}))
+
+(defn read-waveform-peaks
+  "Extract normalized [0..1] amplitude peaks and duration from a PCM audio file
+  (WAV/AIFF/AU) via javax.sound.sampled.AudioSystem for Dopesheet waveform
+  visualization. Returns {:duration seconds :peaks [...] :sample-rate hz :channels n}
+  or nil when the file cannot be decoded as PCM."
+  [^File file bucket-count]
+  (when (and file (.isFile file) (pos? (long bucket-count)))
+    (try
+      (with-open [stream (AudioSystem/getAudioInputStream file)]
+        (let [fmt (.getFormat stream)
+              sample-rate (double (.getSampleRate fmt))
+              channels (max 1 (.getChannels fmt))
+              bits (.getSampleSizeInBits fmt)
+              big-endian (.isBigEndian fmt)
+              signed (= AudioFormat$Encoding/PCM_SIGNED (.getEncoding fmt))
+              unsigned (= AudioFormat$Encoding/PCM_UNSIGNED (.getEncoding fmt))]
+          (when (and (pos? sample-rate)
+                     (or signed unsigned)
+                     (contains? #{8 16} bits))
+            (let [bytes-per-sample (quot bits 8)
+                  frame-size (* channels bytes-per-sample)
+                  raw (.readAllBytes stream)
+                  total-frames (quot (alength raw) frame-size)]
+              (when (pos? total-frames)
+                (let [n-buckets (int (min (long bucket-count) (max 1 total-frames)))
+                      peaks (double-array n-buckets)
+                      frames-per-bucket (/ (double total-frames) (double n-buckets))]
+                  (dotimes [f total-frames]
+                    (let [b-idx (min (dec n-buckets) (int (Math/floor (/ (double f) frames-per-bucket))))
+                          base (* f frame-size)]
+                      (dotimes [ch channels]
+                        (let [off (+ base (* ch bytes-per-sample))
+                              amp (if (= 8 bits)
+                                    (let [b (bit-and 0xFF (aget raw off))]
+                                      (if signed
+                                        (/ (Math/abs (double (aget raw off))) 128.0)
+                                        (/ (Math/abs (- (double b) 128.0)) 128.0)))
+                                    (let [b0 (bit-and 0xFF (aget raw off))
+                                          b1 (bit-and 0xFF (aget raw (inc off)))
+                                          sample (unchecked-short (if big-endian
+                                                                    (bit-or (bit-shift-left b0 8) b1)
+                                                                    (bit-or b0 (bit-shift-left b1 8))))]
+                                      (/ (Math/abs (double sample)) 32768.0)))]
+                          (when (> amp (aget peaks b-idx))
+                            (aset peaks b-idx (min 1.0 amp)))))))
+                  {:duration (/ (double total-frames) sample-rate)
+                   :peaks (vec peaks)
+                   :sample-rate sample-rate
+                   :channels channels}))))))
+      (catch Exception _ nil))))
+
+(defn animation-waveforms
+  "Compute waveform descriptors [{:time :event :audio :duration :peaks}] for all
+  audio-bearing event keyframes in an animation."
+  [project-root document animation-id bucket-count]
+  (when (and project-root document animation-id)
+    (let [playback (events/prepare-playback document)
+          frames (get-in playback [:animations animation-id :frames] [])]
+      (coll/into-> frames []
+        (keep (fn [frame]
+                (when-not (string/blank? (:audio frame))
+                  (try
+                    (when-let [f (resolve-file project-root document (:audio frame))]
+                      (when-let [wf (read-waveform-peaks f bucket-count)]
+                        (assoc wf
+                          :time (double (:time frame 0.0))
+                          :event (:name frame)
+                          :audio (:audio frame))))
+                    (catch Exception _ nil)))))))))

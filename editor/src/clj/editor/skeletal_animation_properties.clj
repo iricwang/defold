@@ -349,7 +349,7 @@
                          (str value)))
         cell (proxy [ListCell] []
                (updateItem [item blank]
-                 (proxy-super updateItem item blank)
+                 (proxy-super updateItem ^Object item (boolean blank))
                  (.setText ^ListCell this (if blank "" (display-text item)))))
         measure (Text.)
         resize (fn resize-choice []

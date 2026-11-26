@@ -21,10 +21,12 @@
             [editor.dialogs :as dialogs]
             [editor.fs :as fs]
             [editor.gl :as gl]
+            [editor.prefs :as prefs]
             [editor.protobuf :as protobuf]
             [editor.resource :as resource]
             [editor.resource-node :as resource-node]
             [editor.resource-watch :as resource-watch]
+            [editor.ui :as ui]
             [editor.workspace :as workspace]
             [integration.test-util :as test-util]
             [support.test-support :refer [with-clean-system]]))
@@ -275,3 +277,108 @@
     "newline: \n"
     "carriage-return: \r"
     "unicode: \u3042"))
+
+;; Verifies the Assets pane toggleable type filter and fuzzy name search flow:
+;; default hidden filter UI, listing all assets of a selected type/group when name
+;; is empty, fuzzy path matching when text is entered, and clean toggle-off restore.
+(deftest asset-browser-type-filter-and-fuzzy-search-test
+  (test-util/with-loaded-project
+    (let [resource-tree (g/node-value workspace :resource-tree)
+          project-files (asset-browser/collect-file-resources resource-tree false)
+          all-with-deps (asset-browser/collect-file-resources resource-tree true)
+          type-opts (asset-browser/available-type-options project-files @test-util/localization)]
+      (is (pos? (count project-files)))
+      (is (> (count all-with-deps) (count project-files)))
+      (is (= :all (:id (first type-opts))))
+      (is (= :all-flat (:id (second type-opts))))
+      (is (some #(= :group/spine (:id %)) type-opts))
+      (is (some #(= [:ext "script"] (:id %)) type-opts))
+      ;; Custom extension parsing supports single/multiple suffixes, leading dots, and '*' wildcards
+      (is (= :all (asset-browser/parse-custom-type-input "  " type-opts)))
+      (is (= [:custom-exts ["spinejson" "spinemodel" "skel"]]
+             (asset-browser/parse-custom-type-input ".spinejson, *.spinemodel skel" type-opts)))
+      (is (= [:custom-exts ["spine*"]]
+             (asset-browser/parse-custom-type-input "spine*" type-opts)))
+      ;; Custom multi-extension filter lists all matching extensions when query is empty
+      (let [{custom-res :resources}
+            (asset-browser/filter-resources project-files [:custom-exts ["atlas" "script"]] "")]
+        (is (some #(= "atlas" (resource/ext %)) custom-res))
+        (is (some #(= "script" (resource/ext %)) custom-res))
+        (is (every? #(contains? #{"atlas" "script"} (resource/ext %)) custom-res)))
+      ;; Wildcard suffix filter (*script) matches script/gui_script/etc.
+      (let [{wc-res :resources}
+            (asset-browser/filter-resources project-files [:custom-exts ["*script"]] "")]
+        (is (pos? (count wc-res)))
+        (is (every? #(clojure.string/ends-with? (clojure.string/lower-case (resource/ext %)) "script") wc-res)))
+      ;; Empty query with a specific type lists ALL resources of that extension in natural order
+      (let [{script-res :resources script-matches :matches}
+            (asset-browser/filter-resources project-files [:ext "script"] "")]
+        (is (pos? (count script-res)))
+        (is (every? #(= "script" (resource/ext %)) script-res))
+        (is (empty? script-matches)))
+      ;; Group filter (:group/scripts) matches .script/.gui_script/.lua etc.
+      (let [{group-res :resources}
+            (asset-browser/filter-resources project-files :group/scripts "")]
+        (is (pos? (count group-res)))
+        (is (every? #(contains? #{"script" "gui_script" "render_script" "editor_script" "lua"}
+                                (clojure.string/lower-case (resource/ext %)))
+                    group-res)))
+      ;; Non-empty query runs fuzzy matching and populates matching-indices
+      (let [{fuzzy-res :resources fuzzy-matches :matches}
+            (asset-browser/filter-resources project-files :all "atl")]
+        (is (pos? (count fuzzy-res)))
+        (is (some #(clojure.string/includes? (resource/proj-path %) "atlas") fuzzy-res))
+        (is (some? (get fuzzy-matches (resource/proj-path (first fuzzy-res))))))
+      ;; UI toggle integration inside TitledPane/AnchorPane mirrors editor.fxml structure
+      (ui/run-now
+        (let [tree-view (javafx.scene.control.TreeView.)
+              content-anchor (javafx.scene.layout.AnchorPane. (into-array javafx.scene.Node [tree-view]))
+              titled-pane (doto (javafx.scene.control.TitledPane. "Assets" content-anchor)
+                            (.setId "assets-pane"))
+              host-anchor (javafx.scene.layout.AnchorPane. (into-array javafx.scene.Node [titled-pane]))
+              _scene (javafx.scene.Scene. host-anchor 300.0 500.0)
+              _ (do (.applyCss host-anchor) (.layout host-anchor))
+              prefs (test-util/make-test-prefs)
+              ab (asset-browser/make-asset-browser workspace tree-view prefs test-util/localization)
+              _ (g/node-value ab :tree-view)
+              _ (do (.applyCss host-anchor) (.layout host-anchor))
+              ^javafx.scene.control.ToggleButton toggle-btn (.lookup host-anchor "#assets-filter-toggle")
+              ^javafx.scene.layout.VBox filter-bar (.lookup content-anchor "#assets-filter-bar")
+              ^javafx.scene.control.ComboBox type-combo (.lookup content-anchor "#assets-filter-type")
+              ^javafx.scene.control.TextField search-field (.lookup content-anchor "#assets-filter-text")]
+          (is (some? toggle-btn))
+          (is (some? filter-bar))
+          ;; Search UI is NOT permanently visible by default
+          (is (false? (.isVisible filter-bar)))
+          (is (false? (.isManaged filter-bar)))
+          ;; Toggle ON -> filter bar becomes visible
+          (.fire toggle-btn)
+          (is (true? (.isVisible filter-bar)))
+          (is (true? (.isManaged filter-bar)))
+          ;; Pick [:ext "script"] with empty text -> lists all .script assets flat
+          (let [script-opt (first (filter #(= [:ext "script"] (:id %)) (.getItems type-combo)))]
+            (is (some? script-opt))
+            (.setValue type-combo script-opt)
+            (.fireEvent type-combo (javafx.event.ActionEvent.))
+            (let [items (mapv #(.getValue ^javafx.scene.control.TreeItem %) (.getChildren (.getRoot tree-view)))]
+              (is (pos? (count items)))
+              (is (every? #(= "script" (resource/ext %)) items))))
+          ;; Enter fuzzy query -> ranks best fuzzy match (/car/car.script) first within .script type
+          (.setText search-field "car")
+          (let [items (mapv #(.getValue ^javafx.scene.control.TreeItem %) (.getChildren (.getRoot tree-view)))]
+            (is (pos? (count items)))
+            (is (= "/car/car.script" (resource/proj-path (first items))))
+            (is (every? #(= "script" (resource/ext %)) items)))
+          ;; Type custom suffix directly into editable type ComboBox with empty search text
+          (.setText search-field "")
+          (.setText (.getEditor type-combo) ".atlas, .collection")
+          (let [items (mapv #(.getValue ^javafx.scene.control.TreeItem %) (.getChildren (.getRoot tree-view)))]
+            (is (some #(= "atlas" (resource/ext %)) items))
+            (is (some #(= "collection" (resource/ext %)) items))
+            (is (every? #(contains? #{"atlas" "collection"} (resource/ext %)) items)))
+          ;; Toggle OFF -> hides bar and restores standard folder tree
+          (.fire toggle-btn)
+          (is (false? (.isVisible filter-bar)))
+          (is (false? (.isManaged filter-bar)))
+          (let [root-children (mapv #(.getValue ^javafx.scene.control.TreeItem %) (.getChildren (.getRoot tree-view)))]
+            (is (some #(and (resource/resource? %) (= "/" (resource/proj-path %))) root-children))))))))
