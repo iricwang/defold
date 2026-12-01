@@ -1,8 +1,8 @@
 {
   "schema": 1,
   "channel": "dev",
-  "revision": 148,
-  "version": "1.14.2-patch.148",
+  "revision": 149,
+  "version": "1.14.3-patch.149",
   "repository": "iricwang/defold",
-  "notes": "Add Spine & Skeletal category group and editable custom file extension suffix input (single/multi-ext and '*' wildcards) to the Assets pane filter bar"
+  "notes": "Sync official Defold dev through 857d6227 (1.14.3: Windows DX12 default, libnogg, shader tools update, archive manifest previews, label animation previews, Bob and editor improvements)"
 }
