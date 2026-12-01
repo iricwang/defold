@@ -117,6 +117,10 @@ if(TARGET gameobject_proto_headers)
   add_dependencies(engine_ddf_generated gameobject_proto_headers)
 endif()
 
+include(functions_bob)
+defold_bob_worker(ENGINE_BOB_WORKER_CLASSES ENGINE_BOB_WORKER_CLASS)
+set(ENGINE_BOB_WORKER_SCRIPT "${ENGINE_ROOT}/../../scripts/cmake/bob_worker.py")
+
 set(ENGINE_CMAKE_CONTENT_SCRIPT "${ENGINE_ROOT}/scripts/build_cmake_content.py")
 set(ENGINE_BOB_LIGHT "${DEFOLD_SDK_ROOT}/share/java/bob-light.jar")
 set(ENGINE_BOB_PLUGIN_JARS)
@@ -149,7 +153,7 @@ set(ENGINE_SHADER_OUTPUT_ARGS)
 # can select later even if they are not in the default engine symbol set.
 if("GraphicsAdapterOpenGL" IN_LIST ENGINE_GRAPHICS_SYMBOLS
     OR "GraphicsAdapterOpenGLES" IN_LIST ENGINE_GRAPHICS_SYMBOLS
-    OR TARGET_PLATFORM MATCHES "^(x86_64-macos|arm64-macos|arm64-ios|arm64_sim-ios)$")
+    OR TARGET_PLATFORM MATCHES "^(x86_64-win32|x86_64-macos|arm64-macos|arm64-ios|arm64_sim-ios)$")
   list(APPEND ENGINE_SHADER_OUTPUT_ARGS --shader-output glsl)
 endif()
 if("GraphicsAdapterVulkan" IN_LIST ENGINE_GRAPHICS_SYMBOLS
@@ -185,10 +189,12 @@ add_custom_command(
     --stamp "${ENGINE_BUILTINS_STAMP}"
     --bob-light "${ENGINE_BOB_LIGHT}"
     --bob-classpath "${ENGINE_BOB_CLASSPATH}"
+    --bob-worker "${ENGINE_BOB_WORKER_CLASSES}"
     --platform "${TARGET_PLATFORM}"
     ${ENGINE_SHADER_OUTPUT_ARGS}
     --java "${Java_JAVA_EXECUTABLE}"
-  DEPENDS "${ENGINE_CMAKE_CONTENT_SCRIPT}" "${ENGINE_BOB_LIGHT}" ${ENGINE_BOB_PLUGIN_JARS} ${ENGINE_CONTENT_SOURCES} ${ENGINE_FONT_CONTENT_SOURCES}
+  DEPENDS "${ENGINE_CMAKE_CONTENT_SCRIPT}" "${ENGINE_BOB_WORKER_SCRIPT}" "${ENGINE_BOB_WORKER_CLASS}"
+    "${ENGINE_BOB_LIGHT}" ${ENGINE_BOB_PLUGIN_JARS} ${ENGINE_CONTENT_SOURCES} ${ENGINE_FONT_CONTENT_SOURCES}
   COMMENT "Building engine builtin archive"
   VERBATIM)
 add_custom_target(engine_builtins
@@ -196,6 +202,7 @@ add_custom_target(engine_builtins
     "${ENGINE_BUILTINS_OUTPUT_DIR}/builtins.arci"
     "${ENGINE_BUILTINS_OUTPUT_DIR}/builtins.arcd"
     "${ENGINE_BUILTINS_OUTPUT_DIR}/builtins.dmanifest")
+add_dependencies(engine_builtins defold_bob_worker)
 if(TARGET bob_light)
   add_dependencies(engine_builtins bob_light)
 endif()
@@ -266,6 +273,11 @@ endif()
 if(TARGET_PLATFORM MATCHES "ios")
   list(APPEND ENGINE_SERVICE_SOURCES "${ENGINE_SRC_DIR}/engine_service_discovery_ios.mm")
 endif()
+if(TARGET_PLATFORM MATCHES "android")
+  list(APPEND ENGINE_SERVICE_SOURCES
+    "${ENGINE_SRC_DIR}/engine_service_perfetto.cpp"
+    "${ENGINE_SRC_DIR}/engine_service_perfetto_android.cpp")
+endif()
 
 defold_add_library(engine_service STATIC ${ENGINE_SERVICE_SOURCES} "${ENGINE_PROFILER_EMBED_CPP}")
 target_include_directories(engine_service PUBLIC "${ENGINE_SRC_DIR}" "${ENGINE_ROOT}" "${CMAKE_CURRENT_BINARY_DIR}")
@@ -289,6 +301,7 @@ target_include_directories(engine_service_null PUBLIC "${ENGINE_SRC_DIR}" "${ENG
 
 set(ENGINE_COMMON_SOURCES
   "${ENGINE_SRC_DIR}/engine.cpp"
+  "${ENGINE_SRC_DIR}/engine_graphics.cpp"
   "${ENGINE_SRC_DIR}/engine_main.cpp"
   "${ENGINE_SRC_DIR}/engine_loop.cpp"
   "${ENGINE_SRC_DIR}/extension.cpp"
@@ -371,18 +384,16 @@ target_link_libraries(engine_release PUBLIC engine_service_null)
 
 defold_feature_enabled(box2dv3 ENGINE_WITH_BOX2DV3)
 defold_feature_enabled(font_layout ENGINE_WITH_FONT_LAYOUT)
-defold_feature_enabled(simd ENGINE_WITH_SIMD)
 
 defold_get_gamesys_libraries(ENGINE_GAMESYS_LIBS)
 defold_get_font_gen_library(ENGINE_FONT_GEN_LIB)
 defold_get_font_libraries(ENGINE_FONT_LIBS)
 
-set(ENGINE_SOUND_LIBS sound decoder_wav decoder_ogg)
+defold_get_sound_libraries(ENGINE_SOUND_LIBS ENGINE_VORBIS_LIB)
 if(WITH_OPENAL)
-  set(ENGINE_SOUND_LIBS sound_openal decoder_wav decoder_ogg)
-elseif(TARGET_PLATFORM MATCHES "^(wasm-web|wasm_pthread-web)$" AND NOT ENGINE_WITH_SIMD)
-  set(ENGINE_SOUND_LIBS sound_nosimd decoder_wav decoder_ogg)
+  set(ENGINE_SOUND_LIBS sound_openal)
 endif()
+list(APPEND ENGINE_SOUND_LIBS decoder_wav ${ENGINE_VORBIS_LIB})
 if(WITH_OPUS)
   list(APPEND ENGINE_SOUND_LIBS opus decoder_opus)
 endif()
@@ -397,10 +408,6 @@ if(TARGET_PLATFORM MATCHES "android")
   else()
     list(APPEND ENGINE_EXTRA_LIBS c++_static)
   endif()
-endif()
-if(NOT TARGET_PLATFORM_OS STREQUAL "win32" AND
-   NOT TARGET_PLATFORM MATCHES "^(arm64-nx64|wasm-web|wasm_pthread-web|x86_64-ps4|x86_64-ps5|x86_64-xbone)$")
-  list(APPEND ENGINE_EXTRA_LIBS tremolo)
 endif()
 
 set(ENGINE_RESOURCE_SYMBOLS
@@ -418,10 +425,8 @@ set(ENGINE_EXPORTED_SYMBOLS
 if(DEFOLD_PLATFORM_SUPPORTS_COMPUTE)
   list(APPEND ENGINE_EXPORTED_SYMBOLS ScriptComputeExt)
 endif()
-if(TARGET_PLATFORM_OS STREQUAL "win32" OR TARGET_PLATFORM MATCHES "^(arm64-nx64|wasm-web|wasm_pthread-web)$")
-  list(APPEND ENGINE_EXPORTED_SYMBOLS AudioDecoderStbVorbis)
-elseif(NOT TARGET_PLATFORM MATCHES "^(x86_64-ps4|x86_64-ps5|x86_64-xbone)$")
-  list(APPEND ENGINE_EXPORTED_SYMBOLS AudioDecoderTremolo)
+if(NOT TARGET_PLATFORM MATCHES "^(x86_64-ps4|x86_64-ps5|x86_64-xbone)$")
+  list(APPEND ENGINE_EXPORTED_SYMBOLS AudioDecoderVorbis)
 endif()
 if(WITH_OPUS)
   list(APPEND ENGINE_EXPORTED_SYMBOLS AudioDecoderOpus)

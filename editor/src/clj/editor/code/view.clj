@@ -2444,6 +2444,26 @@
 
 (def ^:private ^:const completion-icon-text-spacing 4.0)
 
+(defn completion-doc-placement
+  "Place the completion doc popup next to the completion list on the screen.
+
+  Prefers the right side of the list, unless the preferred width only fits on
+  the left or the left has more space. Returns a map with :x, :width, and :side
+  (:left or :right)."
+  [^Rectangle2D screen-bounds ^double list-x ^double list-width ^double pref-width]
+  (let [spacing 6.0
+        left-space (- list-x (.getMinX screen-bounds) spacing)
+        right-space (- (.getMaxX screen-bounds) (+ list-x list-width spacing))]
+    (if (or (<= pref-width right-space)
+            (<= left-space right-space))
+      {:x (+ list-x list-width spacing)
+       :width (min pref-width right-space)
+       :side :right}
+      (let [width (min pref-width left-space)]
+        {:x (- list-x width spacing)
+         :width width
+         :side :left}))))
+
 (defn- completion-list-cell-view [view-node completion]
   (if completion
     (let [{:keys [label description]} (completion-presentation/label-parts completion)
@@ -2596,9 +2616,9 @@
               :desc {:fx/type ui/ext-value :value canvas}
               :popup
               {:fx/type fx.popup/lifecycle
-               :anchor-x (- (.getX anchor) 12.0)
-               :anchor-y (- (.getY anchor) 4.0)
-               :anchor-location :window-top-left
+               :anchor-x (.getX anchor)
+               :anchor-y (.getY anchor)
+               :anchor-location :content-top-left
                :showing completions-showing
                :auto-fix false
                :auto-hide true
@@ -2607,29 +2627,18 @@
                :content [{:fx/type fx/ext-get-ref :ref :content}]}}]
             completions-doc
             (conj
-              (let [pref-doc-width 440.0
-                    doc-max-height (- (.getMaxY screen-bounds) (.getY anchor))
-                    spacing 6.0
-                    left-space (- (.getX anchor) (.getMinX screen-bounds) spacing)
-                    right-space (- (.getMaxX screen-bounds)
-                                   (+ (.getX anchor) completions-width spacing))
-                    align-right (or (<= pref-doc-width right-space)
-                                    (<= left-space right-space))
-                    doc-width (max 0.0 (if align-right
-                                         (min pref-doc-width right-space)
-                                         (min pref-doc-width left-space)))
+              (let [doc-max-height (- (.getMaxY screen-bounds) (.getY anchor))
+                    {doc-x :x doc-width :width doc-side :side}
+                    (completion-doc-placement screen-bounds (.getX anchor) completions-width 450.0)
                     doc (:doc selected-completion)]
                 {:fx/type fxui/with-popup-window
                  :desc {:fx/type fx/ext-get-ref :ref :content}
                  :popup
                  {:fx/type fx.popup/lifecycle
-                  :anchor-x (let [x (- (.getX anchor) 12.0)]
-                              (if align-right
-                                (+ x completions-width spacing)
-                                (- x doc-width spacing)))
-                  :anchor-y (- (.getY anchor) 5.0)
-                  :anchor-location :window-top-left
-                  :showing (pos? doc-width)
+                  :anchor-x doc-x
+                  :anchor-y (.getY anchor)
+                  :anchor-location :content-top-left
+                  :showing true
                   :auto-fix false
                   :auto-hide false
                   :hide-on-escape false
@@ -2640,6 +2649,7 @@
                                         (cond->
                                           {:fx/type markdown-view/view
                                            :base-url (:base-url doc)
+                                           :code-block-scroll-key (completion-identifier selected-completion)
                                            :event-filter (fn [e]
                                                            (when (instance? KeyEvent e)
                                                              (let [^KeyEvent e e
@@ -2649,12 +2659,10 @@
                                                                (ui/send-event! target e)
                                                                (.consume e))))
                                            :max-width doc-width
-                                           :min-width doc-width
-                                           :pref-width doc-width
                                            :max-height doc-max-height
                                            :project project
                                            :content (completion-presentation/documentation selected-completion)}
-                                          (not align-right)
+                                          (= :left doc-side)
                                           (assoc :min-width doc-width))]}]}})))}}))))
 
 (node-types/register-node-type-name! CodeEditorView "code")
@@ -3702,6 +3710,12 @@
       :children)
     (map #(dissoc % :children))))
 
+(def ^:private language-server-loading-message (localization/message "code.language-server.loading"))
+
+(defn- document-symbols->items [document-symbols]
+  (mapv #(select-keys % [:name :kind :selection-range :detail :tags])
+        (flatten-document-symbols document-symbols)))
+
 (handler/defhandler :code.jump-to-symbol :code-view
   (enabled? [view-node evaluation-context]
     (let [resource-node (get-property view-node :resource-node evaluation-context)
@@ -3715,9 +3729,14 @@
             localization (get-property view-node :localization evaluation-context)]
         (if-not (lsp/has-language-servers-running-for-resource? lsp resource)
           (show-no-language-server-for-resource-language-notification! resource)
-          (let [document-symbols (get-property view-node :document-symbols evaluation-context)
-                items (mapv #(select-keys % [:name :kind :selection-range :detail :tags])
-                            (flatten-document-symbols document-symbols))
+          (let [items (document-symbols->items (get-property view-node :document-symbols evaluation-context))
+                items-ref (atom {:items items :loading true})
+                _ (lsp/get-document-symbols!
+                    lsp resource
+                    (fn on-document-symbols [document-symbols]
+                      (ui/run-later
+                        (reset! items-ref {:items (document-symbols->items document-symbols)
+                                           :loading false}))))
                 ;; Previewing moves the cursor as the selection changes, so remember
                 ;; where we started to put it back if the dialog is cancelled.
                 original-view {:cursor-ranges (get-property view-node :cursor-ranges evaluation-context)
@@ -3728,6 +3747,9 @@
                   items
                   localization
                   {:title (localization/message "dialog.jump-to-symbol.title")
+                   :items-ref items-ref
+                   :loading-message language-server-loading-message
+                   :item-key (juxt :name :kind)
                    :ok-label (localization/message "dialog.jump-to-symbol.button.ok")
                    :prompt (localization/message "dialog.jump-to-symbol.prompt")
                    :filter-fn (partial fuzzy-choices/filter-options :name :name)
